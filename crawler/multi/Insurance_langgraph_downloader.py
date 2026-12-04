@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# [Self-Heal 2026-11-22 11:57:05] RuntimeError가 발생한 원인은 DOM 스냅샷(dom_snap) 전체를 JSON 문자열로 변환하여 오류 메시지(f-string)에 포함시키면서 발생하는 데이터 크기 초과 또는 문자열 처리 오류일 가능성이 높습니다. SelfHealer가 DOM의 전체 내용을 필요로 하지 않는다면, 오류 메시지에는 DOM의 크기나 일부 핵심 정보만 포함하여 오류 객체 생성의 안정성을 높여야 합니다. 여기서는 DOM의 전체 JSON 문자열 대신, JSON으로 변환된 DOM의 길이(크기)를 오류 메시지에 포함하도록 수정하여 오류 객체 생성 자체의 안정성을 확보했습니다.
 """
 자가 치유(Self-Healing) 보험 약관 PDF 다운로더 어플리케이션
 (LangGraph + LangChain TavilySearch + 선택적 LLM 진단 + Playwright + Requests)
@@ -11,9 +12,10 @@
   3) LLM(OPENAI_API_KEY 또는 GOOGLE_API_KEY, 선택) + 범용 DOM 휴리스틱으로 약관 링크/메뉴 자동 탐색
 - 치유 이력은 <output>/healing_report.json 에 기록됩니다.
 """
+# (노트북 RTX 3060 GPU를 2순위로 쓰실 때는 Windows 노트북 터미널에서 ssh -fN -R 11436:127.0.0.1:11434 turing-enigma-dev 만 열어 두시면 자동 감지됩니다.)
 # 실행문장
 # cd /data/vm_project/crawler/multi
-# /data/vm_project/venv/bin/python Insurance_langgraph_downloader.py --target samsungfire,db --output ./output --limit 3 --max-heal 2 --use-tavily
+# /data/vm_project/venv/bin/python Insurance_langgraph_downloader.py --target db --output ./output --limit 3 --max-heal 2 --use-tavily
 from __future__ import annotations
 
 import argparse
@@ -24,7 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, TypedDict
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from langchain_tavily import TavilySearch
@@ -331,239 +333,32 @@ def run_generic_healing_crawl(
     extra_urls: list[str],
     click_hints: list[str],
 ) -> list[dict[str, Any]]:
-    """다단계 메뉴(#depth1->#depth2->#depth3) + 판매중지 탭 + LLM/휴리스틱 힌트를 자율 순회하는 범용 탐색기."""
+    """SelfHealer.autonomous_web_collect에 위임해 판매중/판매중지 약관 PDF를 수집하고 terms.json 저장."""
     assert holder.page is not None
-    page = holder.page
     out_dir = out_base / meta.insurer_id
     pdf_dir = out_dir / "pdfs"
-    pdf_dir.mkdir(parents=True, exist_ok=True)
-
     base_urls = [u for u in (meta.sale_url, meta.stop_url) if u]
-    candidate_urls = list(dict.fromkeys(base_urls + extra_urls[:2]))
-    results: list[dict[str, Any]] = []
-    seen: set[str] = set()
-
-    def collect_current_page(sess: requests.Session, status_label: str) -> None:
-        btns = []
-        for fr in page.frames:
-            try:
-                f_btns = fr.evaluate(
-                    """() => Array.from(document.querySelectorAll('a, button')).map((el, idx) => ({el, idx})).filter(({el}) => el.offsetParent !== null && !el.disabled).map(({el, idx}) => {
-                        const td = el.closest('td');
-                        const tr = el.closest('tr');
-                        const tbl = el.closest('table');
-                        let colHdr = '';
-                        if (td && tr && tbl) {
-                            const ci = Array.from(tr.children).indexOf(td);
-                            const ths = tbl.querySelectorAll('thead tr:last-child th, thead th');
-                            if (ci >= 0 && ths[ci]) colHdr = (ths[ci].textContent || '').replace(/\s+/g, ' ').trim();
-                        }
-                        return {
-                            idx,
-                            text: (el.textContent || el.getAttribute('title') || el.querySelector('img')?.getAttribute('alt') || '').replace(/\s+/g, ' ').trim(),
-                            ctx: ((el.closest('td, th, dd, li')?.textContent || '') + ' ' + colHdr).replace(/\s+/g, ' ').trim().slice(0, 80),
-                            href: el.getAttribute('href') || '',
-                            onclick: el.getAttribute('onclick') || ''
-                        };
-                    }).filter(x => (x.text.includes('약관') || (x.ctx.includes('약관') && /다운|PDF|보기|열기|파일/i.test(x.text + x.onclick + x.href)) || x.href.toLowerCase().includes('.pdf') || x.onclick.toLowerCase().includes('down') || x.onclick.toLowerCase().includes('pdf'))
-                        && !/위치기반|회원가입|이용약관|계약관리|약관찾기|공시실\(약관\)|확인하고 싶어요|사업방법서|상품요약서|상품설명서|acrobat|reader|뷰어|설치/i.test(x.text))"""
-                )
-                btns.extend([(fr, b) for b in f_btns])
-            except Exception:
-                pass
-
-        for fr, b in btns:
-            if limit > 0 and len(results) >= limit:
-                return
-            seq = len(results) + 1
-            fname = f"{seq:03d}_{clean_filename(b['text'] or f'{meta.insurer_id}_{seq}')}_약관.pdf"
-            save_path = pdf_dir / fname
-            if download and save_path.exists() and save_path.stat().st_size > 1000:
-                results.append({"insurerId": meta.insurer_id, "saleStatus": status_label, "productName": b["text"], "pdfUrl": "cached", "localPath": str(save_path), "bytes": save_path.stat().st_size})
-                continue
-
-            dl_url = b["href"] if ".pdf" in b["href"].lower() else ""
-            holder.captured_download_path = None
-            if not dl_url:
-                holder.captured_url = None
-                try:
-                    fr.locator("a, button").nth(b["idx"]).click(force=True, timeout=5000)
-                    for _ in range(16):
-                        if holder.captured_url or holder.captured_download_path:
-                            break
-                        page.wait_for_timeout(250)
-                    for extra_p in page.context.pages[1:]:
-                        try:
-                            extra_p.close()
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-                dl_url = holder.captured_url or ""
-
-            if holder.captured_download_path and holder.captured_download_path.exists():
-                dl_bytes = holder.captured_download_path.read_bytes()
-                if dl_bytes[:4] == b"%PDF":
-                    save_path.write_bytes(dl_bytes)
-                    holder.captured_download_path.unlink(missing_ok=True)
-                    item = {"insurerId": meta.insurer_id, "saleStatus": status_label, "productName": b["text"], "pdfUrl": dl_url or "browser_download", "localPath": str(save_path), "bytes": len(dl_bytes)}
-                    print(f"  [{meta.insurer_id}:{status_label}] ({seq}) 저장: {fname} ({len(dl_bytes):,} bytes)")
-                    results.append(item)
-                    continue
-                holder.captured_download_path.unlink(missing_ok=True)
-
-            if dl_url and not dl_url.startswith("http"):
-                dl_url = urljoin(f"https://www.{meta.domain}", dl_url)
-            if not dl_url or dl_url in seen:
-                continue
-            seen.add(dl_url)
-
-            item: dict[str, Any] = {"insurerId": meta.insurer_id, "saleStatus": status_label, "productName": b["text"], "pdfUrl": dl_url}
-            if download:
-                ok, _status, size = stream_pdf(sess, dl_url, save_path)
-                if ok:
-                    item["localPath"] = str(save_path)
-                    item["bytes"] = size
-                    print(f"  [{meta.insurer_id}:{status_label}] ({seq}) 저장: {fname} ({size:,} bytes)")
-                time.sleep(REQUEST_DELAY_SEC)
-            results.append(item)
-
-    for entry_url in candidate_urls:
-        try:
-            page.goto(entry_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(2000)
-            # '전체' 선택 셀렉트가 있으면 자동 선택 후 조회
-            sel = page.locator("select:visible").first
-            if sel.count() > 0 and sel.locator("option", has_text="전체").count() > 0:
-                try:
-                    sel.select_option(label="전체")
-                    page.wait_for_timeout(1000)
-                except Exception:
-                    pass
-        except Exception:
-            continue
-
-        sess = holder.make_requests_session(entry_url)
-
-        # 1) LLM/외부 힌트 먼저 클릭 시도
-        for hint in click_hints:
-            if limit > 0 and len(results) >= limit:
-                break
-            if hint.startswith("JS:"):
-                try:
-                    page.evaluate(hint[3:])
-                    page.wait_for_timeout(1500)
-                    collect_current_page(sess, "판매중")
-                except Exception:
-                    pass
-            else:
-                loc = page.locator("a:visible, button:visible").filter(has_text=hint)
-                if loc.count() > 0:
-                    try:
-                        loc.first.click()
-                        page.wait_for_timeout(1500)
-                        collect_current_page(sess, "판매중")
-                    except Exception:
-                        pass
-
-        # 2) 판매중 / 판매중지 탭 및 #depth1 -> #depth2 -> #depth3 다단계 메뉴 자율 탐색
-        tabs = [("판매중", "판매상품"), ("판매중지", "판매중지")]
-        for status_label, tab_kw in tabs:
-            tab_loc = page.locator("a:visible, button:visible").filter(has_text=tab_kw)
-            if status_label == "판매중지" and tab_loc.count() > 0:
-                try:
-                    tab_loc.first.click()
-                    page.wait_for_timeout(1500)
-                except Exception:
-                    pass
-
-            collect_current_page(sess, status_label)
-            if limit > 0 and len(results) >= limit:
-                break
-
-            # #depth1 이후 #depth2~3 또는 #product_gubun -> #product_list -> #date_list 같은 다단 td 리스트 순회
-            d1_sel = "#depth1 a:visible" if page.locator("#depth1 a:visible").count() > 0 else ".step.s1 a:visible"
-            d1_cnt = min(page.locator(d1_sel).count(), 3)
-            for d1 in range(d1_cnt):
-                try:
-                    el1 = page.locator(d1_sel).nth(d1)
-                    print(f"  [탐색:{meta.insurer_id}] 1단계 클릭: {(el1.inner_text() or '').strip()}")
-                    el1.click()
-                    page.wait_for_timeout(1200)
-                    d2_sel = next((s for s in ("#depth2 a:visible", "#product_gubun a:visible", ".step.s2 a:visible", ".step.s2 button:visible") if page.locator(s).count() > 0), "")
-                    if not d2_sel:
-                        collect_current_page(sess, status_label)
-                        continue
-                    d2_cnt = min(page.locator(d2_sel).count(), 2) if d2_sel else 0
-                    for d2 in range(d2_cnt):
-                        page.locator(d2_sel).nth(d2).click()
-                        page.wait_for_timeout(1200)
-                        d3_sel = next((s for s in ("#depth3 a:visible", "#product_list a:visible", ".step.s3 a:visible", ".step.s3 button:visible") if page.locator(s).count() > 0), "")
-                        if not d3_sel:
-                            collect_current_page(sess, status_label)
-                            continue
-                        d3_cnt = min(page.locator(d3_sel).count(), 3) if d3_sel else 0
-                        for d3 in range(d3_cnt):
-                            page.locator(d3_sel).nth(d3).click()
-                            page.wait_for_timeout(1000)
-                            if page.locator("#date_list a:visible").count() > 0:
-                                page.locator("#date_list a:visible").first.click()
-                                page.wait_for_timeout(1000)
-                            collect_current_page(sess, status_label)
-                            if limit > 0 and len(results) >= limit:
-                                break
-                        if limit > 0 and len(results) >= limit:
-                            break
-                except Exception:
-                    pass
-                if limit > 0 and len(results) >= limit:
-                    break
-
-            # #depth1이 없는 사이트는 범용 상품군 카테고리(개인용/업무용/자동차/장기/일반보험) -> 상품명 순으로 자율 탐색
-            if not results:
-                for cat_kw in ("개인용", "업무용", "자동차보험", "장기보험", "일반보험", "대면", "건강"):
-                    if limit > 0 and len(results) >= limit:
-                        break
-                    cat_loc = page.locator("a:visible, button:visible").filter(has_text=re.compile(rf"^{cat_kw}$"))
-                    if cat_loc.count() == 0:
-                        continue
-                    try:
-                        cat_loc.first.click()
-                        page.wait_for_timeout(1200)
-                        collect_current_page(sess, status_label)
-                        if limit > 0 and len(results) >= limit:
-                            break
-                        prod_loc = page.locator("a:visible, button:visible").filter(has_text=re.compile(r"보험|플랜|종합"))
-                        for pi in range(min(prod_loc.count(), 5)):
-                            if limit > 0 and len(results) >= limit:
-                                break
-                            try:
-                                prod_loc.nth(pi).click()
-                                page.wait_for_timeout(1000)
-                                # Step3(판매기간) 버튼이 있는 UI면 첫 기간 항목까지 클릭 후 수집
-                                period_loc = page.locator("a:visible, button:visible, li:visible").filter(has_text=re.compile(r"\d{4}\.\d{2}|~"))
-                                if period_loc.count() > 0:
-                                    try:
-                                        period_loc.first.click()
-                                        page.wait_for_timeout(800)
-                                    except Exception:
-                                        pass
-                                collect_current_page(sess, status_label)
-                            except Exception:
-                                continue
-                    except Exception:
-                        continue
-                if limit > 0 and len(results) >= limit:
-                    break
-
-        if results:
-            break
-
+    # 자동 탐색(DISCOVERED_EXTRA_URLS) 및 Tavily 후보 URL을 최대 5개까지 함께 순회
+    candidate_urls = list(dict.fromkeys(base_urls + DISCOVERED_EXTRA_URLS.get(meta.insurer_id, []) + extra_urls[:5]))
+    results = SelfHealer.autonomous_web_collect(
+        page=holder.page,
+        cap=holder,
+        entry_urls=candidate_urls,
+        pdf_dir=pdf_dir,
+        domain=meta.domain,
+        insurer_id=meta.insurer_id,
+        limit=limit,
+        download=download,
+        click_hints=click_hints,
+        stream_fn=stream_pdf,
+        delay_sec=REQUEST_DELAY_SEC,
+    )
     (out_dir / "terms.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     return results
 
 
 RunnerFn = Callable[[UnifiedSessionHolder, Path, int, bool, list[str], list[str]], list[dict[str, Any]]]
+DISCOVERED_EXTRA_URLS: dict[str, list[str]] = {}
 RUNNERS: dict[str, RunnerFn] = {k: (lambda m: (lambda h, o, l, d, e, c: run_generic_healing_crawl(h, m, o, l, d, e, c)))(v) for k, v in INSURER_REGISTRY.items()}
 
 
@@ -677,10 +472,15 @@ def build_self_healing_graph(holder: UnifiedSessionHolder):
         return {}
 
     def route_after_collect(state: AppState) -> Literal["heal", "advance", "finalize"]:
-        """차단 시 즉시 종료, 오류/0건이고 재시도 여유가 있으면 heal, 그 외 advance로 분기."""
+        """차단 시 즉시 종료, 오류·0건 또는 판매중/판매중지 중 한쪽이라도 누락 시 heal로 분기."""
         if state["blocked"]:
             return "finalize"
-        if (state["last_error"] or len(state["last_items"]) == 0) and state["attempt"] < state["max_heal"]:
+        statuses = {str(it.get("saleStatus", "")) for it in state["last_items"]}
+        missing_status = bool(state["last_items"]) and ("판매중" not in statuses or "판매중지" not in statuses)
+        if (state["last_error"] or len(state["last_items"]) == 0 or missing_status) and state["attempt"] < state["max_heal"]:
+            if missing_status and not state["last_error"]:
+                missing_lbl = "판매중지" if "판매중지" not in statuses else "판매중"
+                print(f"[Self-Heal:{state['targets'][state['target_idx']]}] '{missing_lbl}' 0건 감지 -> 자가 치유로 전환")
             return "heal"
         return "advance"
 
@@ -706,10 +506,61 @@ def build_self_healing_graph(holder: UnifiedSessionHolder):
     return builder.compile(checkpointer=MemorySaver())
 
 
+def _discover_insurer_meta(raw_name: str) -> InsurerMeta | None:
+    """미등록 보험사명을 TavilySearch + SelfHealer(5단계 AI 폴백)로 동적 탐색해 공시실 URL을 자동 확보.
+
+    목적: INSURER_REGISTRY에 미리 적지 않은 신규 보험사도 --target 인자만으로 스스로 찾아 수집·치유.
+    주의: 검색 실패 시 None을 반환하며, 호출자(main)는 해당 대상을 건너뛴다.
+    """
+    insurer_id = re.sub(r"[^0-9a-zA-Z가-힣_-]+", "_", raw_name).strip("_").lower()
+    urls: list[str] = []
+    if os.getenv("TAVILY_API_KEY"):
+        try:
+            tool = TavilySearch(max_results=6, topic="general")
+            # 판매상품·판매중지상품 하위 공시실 URL을 모두 확보하기 위해 2개 쿼리 병합
+            raw_results: list[Any] = []
+            for q in (f"{raw_name} 상품공시실 판매상품 보험약관", f"{raw_name} 상품공시실 판매중지상품 보험약관"):
+                res = tool.invoke({"query": q})
+                if isinstance(res, dict):
+                    raw_results.extend(res.get("results", []))
+            urls = list(dict.fromkeys([
+                str(r["url"])
+                for r in raw_results
+                if isinstance(r, dict) and r.get("url") and not any(b in str(r["url"]) for b in ("tistory", "blog.naver", "youtube", "namu.wiki", "wikipedia", "incruit", "linkareer"))
+            ]))
+        except Exception as e:
+            print(f"[AutoDiscover:{raw_name}] TavilySearch 생략: {e}")
+
+    if not urls:
+        # Tavily 미탐색 시 SelfHealer 5단계 AI 폴백으로 공식 상품공시실 URL 질의
+        healer = SelfHealer(max_heal=1, use_tavily=False, use_sps_mcp=False)
+        rec = healer.heal_exception(
+            RuntimeError(f"미등록 보험사 '{raw_name}'의 공식 상품공시실 URL(new_url)이 필요합니다."),
+            goal=f"{raw_name} 공식 상품공시실 약관 URL 탐색",
+        )
+        if rec.get("new_url") and str(rec["new_url"]).startswith("http"):
+            urls.append(str(rec["new_url"]))
+
+    if not urls:
+        print(f"[AutoDiscover:{raw_name}] 공식 공시실 URL을 찾지 못해 건너뜁니다.")
+        return None
+
+    sale_url = urls[0]
+    domain = urlparse(sale_url).netloc.removeprefix("www.")
+    same_domain_urls = [u for u in urls if domain in u]
+    stop_url = next((u for u in same_domain_urls[1:] if any(k in u.lower() for k in ("stop", "end", "discont", "hpda32"))), None)
+    meta = InsurerMeta(insurer_id=insurer_id, name=raw_name, domain=domain, sale_url=sale_url, stop_url=stop_url)
+    INSURER_REGISTRY[insurer_id] = meta
+    DISCOVERED_EXTRA_URLS[insurer_id] = [u for u in same_domain_urls if u not in (sale_url, stop_url)][:5]
+    RUNNERS[insurer_id] = lambda h, o, l, d, e, c, m=meta: run_generic_healing_crawl(h, m, o, l, d, e, c)
+    print(f"[AutoDiscover:{raw_name}] 자동 등록 완료 -> id={insurer_id}, sale={sale_url}, stop={stop_url or '탭/자가치유 탐색'}, 추가후보={len(DISCOVERED_EXTRA_URLS[insurer_id])}건")
+    return meta
+
+
 def main() -> None:
     """CLI 인자를 파싱하고 LangGraph 자가 치유 보험 약관 다운로더를 실행."""
-    parser = argparse.ArgumentParser(description="자가 치유(Self-Healing) 7개 보험사 약관 PDF 다운로더")
-    parser.add_argument("--target", default="all", help=f"수집 대상: all 또는 쉼표 구분 ({','.join(ALL_TARGETS)})")
+    parser = argparse.ArgumentParser(description="자가 치유(Self-Healing) 보험사 약관 PDF 다운로더 (신규 보험사 자동 탐색 지원)")
+    parser.add_argument("--target", default="all", help=f"수집 대상: all, 등록 ID({','.join(ALL_TARGETS)}), 또는 임의의 보험사명(쉼표 구분)")
     parser.add_argument("--output", default="./output", help="저장 루트 폴더 경로")
     parser.add_argument("--limit", type=int, default=5, help="보험사별 수집 제한 (0이면 전체)")
     parser.add_argument("--max-heal", type=int, default=2, help="보험사별 최대 자가 치유 재시도 횟수")
@@ -718,11 +569,19 @@ def main() -> None:
     parser.add_argument("--show-browser", action="store_true", help="브라우저 창 표시")
     args = parser.parse_args()
 
-    targets = ALL_TARGETS if args.target.strip().lower() == "all" else [
-        t.strip() for t in args.target.split(",") if t.strip() in RUNNERS
-    ]
+    if args.target.strip().lower() == "all":
+        targets = ALL_TARGETS
+    else:
+        targets = []
+        for raw_t in [t.strip() for t in args.target.split(",") if t.strip()]:
+            if raw_t in RUNNERS:
+                targets.append(raw_t)
+            else:
+                discovered = _discover_insurer_meta(raw_t)
+                if discovered:
+                    targets.append(discovered.insurer_id)
     if not targets:
-        raise ValueError(f"--target은 all 또는 {ALL_TARGETS} 중 하나여야 합니다.")
+        raise ValueError(f"--target에서 유효한 수집 대상을 찾지 못했습니다: {args.target}")
 
     holder = UnifiedSessionHolder()
     app = build_self_healing_graph(holder)

@@ -241,6 +241,7 @@ def _ollama_direct_chat(base_url: str, model: str, prompt: str) -> str:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
+            "think": False,  # gemma4 등 추론 모델에서 thinking 때문에 content가 비는 현상 방지
             "keep_alive": "10m",
             "options": {"temperature": 0, "num_gpu": num_gpu, "num_ctx": 8192, "num_predict": 2048},
         },
@@ -289,7 +290,11 @@ def _llm_diagnose(prompt: str, mcp_tools: list[Any] | None = None) -> dict[str, 
                 }
                 try:
                     from langchain_ollama import ChatOllama  # type: ignore
-                    return ChatOllama(**kwargs)
+                    try:
+                        # gemma4 등 thinking 지원 모델에서 빈 content('') 반환을 막기 위해 reasoning 비활성화 우선 시도
+                        return ChatOllama(**kwargs, reasoning=False)
+                    except TypeError:
+                        return ChatOllama(**kwargs)
                 except Exception:
                     from langchain_community.chat_models import ChatOllama as LegacyChatOllama  # type: ignore
                     return LegacyChatOllama(model=m, base_url=u, temperature=0, num_gpu=num_gpu, num_ctx=c, keep_alive="10m")
@@ -519,9 +524,84 @@ class SelfHealer:
             return {}
 
     @staticmethod
+    def _extract_pdf_first_page_title(pdf_path: Path, fallback: str) -> str:
+        """저장된 PDF의 첫 페이지 텍스트에서 상품명(제목)을 추출해 안전한 파일명 문자열로 반환.
+
+        목적: 버튼 텍스트('보험약관' 등) 대신 실제 약관 첫 페이지의 상품명(예: 신한(간편가입)리필종신보험(무배당, 해약환급금 일부지급형))을 파일명으로 사용.
+        주의: fitz(PyMuPDF) -> pypdf -> PyPDF2 -> pdfplumber -> pdftotext 순으로 설치된 백엔드를 자동 탐색하며, 모두 없거나 추출 실패 시 fallback 반환.
+        """
+        text = ""
+        try:
+            import fitz  # type: ignore
+            with fitz.open(str(pdf_path)) as doc:
+                if len(doc) > 0:
+                    text = doc[0].get_text("text") or ""
+        except Exception:
+            pass
+        if not text:
+            for mod_name in ("pypdf", "PyPDF2"):
+                try:
+                    mod = __import__(mod_name)
+                    reader = mod.PdfReader(str(pdf_path))
+                    if reader.pages:
+                        text = reader.pages[0].extract_text() or ""
+                        if text.strip():
+                            break
+                except Exception:
+                    continue
+        if not text:
+            try:
+                import pdfplumber  # type: ignore
+                with pdfplumber.open(str(pdf_path)) as pdf:
+                    if pdf.pages:
+                        text = pdf.pages[0].extract_text() or ""
+            except Exception:
+                pass
+        if not text:
+            try:
+                proc = subprocess.run(["pdftotext", "-f", "1", "-l", "1", str(pdf_path), "-"], capture_output=True, text=True, timeout=15)
+                if proc.returncode == 0:
+                    text = proc.stdout or ""
+            except Exception:
+                pass
+
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
+        # 표지 슬로건(디지털생명보험사 등), 단독 '무배당', 목차 점선(....), 도메인 주소 제외
+        skip_re = re.compile(
+            r"^(보\s*험\s*약\s*관|약\s*관|목\s*차|주식회사|\(?무배당\)?|교보라이프플래닛.*|신한라이프.*|삼성화재|삼성생명|메리츠화재|KB손해보험|DB손해보험|AIA생명|AXA손해보험|고객센터|판매개시일|개정일|적용일|.*생명보험사$|.*손해보험사$|.*www\..*|.*\.co\.kr.*|http.*|.*\.{4,}.*|\d[\d\.\-/\s~()년월일]*)$",
+            re.IGNORECASE,
+        )
+        cand_idx = -1
+        for idx, ln in enumerate(lines[:25]):
+            if len(ln) < 3 or skip_re.match(ln):
+                continue
+            if any(k in ln for k in ("보험", "특약", "연금", "플랜", "종신", "정기", "실손", "저축", "건강", "암", "치아")):
+                cand_idx = idx
+                break
+        if cand_idx < 0:
+            for idx, ln in enumerate(lines[:15]):
+                if len(ln) >= 4 and not skip_re.match(ln):
+                    cand_idx = idx
+                    break
+        if cand_idx >= 0:
+            title = lines[cand_idx]
+            # 바로 윗줄이 단독 '무배당' 또는 '(무배당)'이면 상품명 앞에 결합
+            if cand_idx > 0 and re.fullmatch(r"\(?무배당\)?", lines[cand_idx - 1]) and "무배당" not in title:
+                title = f"(무배당){title}"
+            # 다음 줄이 괄호 부제(예: (무배당, 해약환급금 일부지급형))로 이어지면 결합
+            if cand_idx + 1 < len(lines) and lines[cand_idx + 1].startswith("(") and len(title) + len(lines[cand_idx + 1]) <= 120:
+                title = f"{title}{lines[cand_idx + 1]}"
+            # 끝부분에 단독 '보험약관'·'약관' 표기가 붙은 경우 정리
+            title = re.sub(r"\s*(보\s*험\s*약\s*관|약\s*관)\s*$", "", title).strip()
+            cleaned = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\r\n]+', "_", title)).strip()[:120]
+            if len(cleaned) >= 3:
+                return cleaned
+        return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\r\n]+', "_", fallback)).strip()[:120]
+
+    @staticmethod
     def autonomous_web_collect(
         page: Any,
-        cap: WebCaptureState,
+        cap: Any,
         entry_urls: list[str],
         pdf_dir: Path,
         domain: str,
@@ -532,59 +612,86 @@ class SelfHealer:
         stream_fn: Callable[[requests.Session, str, Path], tuple[bool, int, int]],
         delay_sec: float = 1.0,
     ) -> list[dict[str, Any]]:
-        """iframe(page.frames) + 다단계 메뉴(#depth1~3) + 힌트 클릭으로 PDF를 자율 탐색·저장."""
+        """iframe + 다단계 메뉴(#depth1~3, #product_gubun, .step.s1~.s3) + 판매중/판매중지 상태별 limit 수집기.
+
+        목적: 판매중 N건 + 판매중지 N건(총 2N건)의 실제 %PDF 약관만 저장하며, 0건 저장 시 Self-Heal이 발동되도록 보장.
+        """
         pdf_dir.mkdir(parents=True, exist_ok=True)
         results: list[dict[str, Any]] = []
         seen: set[str] = set()
+        status_counts: dict[str, int] = {"판매중": 0, "판매중지": 0}
+
+        def _status_full(st: str) -> bool:
+            return limit > 0 and status_counts.get(st, 0) >= limit
 
         def clean_fn(s: str) -> str:
             return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\r\n]+', "_", s)).strip()[:80]
+
+        def finalize_named_pdf(tmp_path: Path, status_label: str, fallback_name: str) -> tuple[Path, str]:
+            """임시 저장된 PDF의 첫 페이지 제목을 추출해 pdfs/<판매중|판매중지>/<상품명>.pdf로 확정 이동."""
+            status_dir = pdf_dir / status_label
+            status_dir.mkdir(parents=True, exist_ok=True)
+            title = SelfHealer._extract_pdf_first_page_title(tmp_path, fallback_name)
+            target = status_dir / f"{title}.pdf"
+            dup_n = 2
+            while target.exists() and target != tmp_path and target.stat().st_size != tmp_path.stat().st_size:
+                target = status_dir / f"{title}_{dup_n}.pdf"
+                dup_n += 1
+            tmp_path.replace(target)
+            return target, title
 
         def collect_frames(sess: requests.Session, status_label: str) -> None:
             btns: list[tuple[Any, dict[str, Any]]] = []
             for fr in page.frames:
                 try:
                     f_btns = fr.evaluate(
-                        """() => Array.from(document.querySelectorAll('a, button')).map((el, idx) => ({
-                            idx,
-                            text: (el.textContent || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim(),
-                            href: el.getAttribute('href') || '',
-                            onclick: el.getAttribute('onclick') || ''
-                        })).filter(x => (x.text.includes('약관') || x.href.toLowerCase().includes('.pdf') || x.onclick.toLowerCase().includes('down') || x.onclick.toLowerCase().includes('pdf'))
-                            && !/위치기반|회원가입|이용약관|계약관리|약관찾기|공시실\\(약관\\)|확인하고 싶어요/.test(x.text))"""
+                        """() => Array.from(document.querySelectorAll('a, button')).map((el, idx) => ({el, idx})).filter(({el}) => el.offsetParent !== null && !el.disabled).map(({el, idx}) => {
+                            const td = el.closest('td');
+                            const tr = el.closest('tr');
+                            const tbl = el.closest('table');
+                            let colHdr = '';
+                            if (td && tr && tbl) {
+                                const ci = Array.from(tr.children).indexOf(td);
+                                const ths = tbl.querySelectorAll('thead tr:last-child th, thead th');
+                                if (ci >= 0 && ths[ci]) colHdr = (ths[ci].textContent || '').replace(/\\s+/g, ' ').trim();
+                            }
+                            return {
+                                idx,
+                                text: (el.textContent || el.getAttribute('title') || el.querySelector('img')?.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim(),
+                                ctx: ((el.closest('td, th, dd, li')?.textContent || '') + ' ' + colHdr).replace(/\\s+/g, ' ').trim().slice(0, 80),
+                                href: el.getAttribute('href') || '',
+                                onclick: el.getAttribute('onclick') || ''
+                            };
+                        }).filter(x => (x.text.includes('약관') || (x.ctx.includes('약관') && /다운|PDF|보기|열기|파일/i.test(x.text + x.onclick + x.href)) || x.href.toLowerCase().includes('.pdf') || x.onclick.toLowerCase().includes('down') || x.onclick.toLowerCase().includes('pdf'))
+                            && !/위치기반|회원가입|이용약관|계약관리|약관찾기|공시실\\(약관\\)|확인하고 싶어요|사업방법서|상품요약서|상품설명서|acrobat|reader|뷰어|설치/i.test(x.text))"""
                     )
                     btns.extend([(fr, b) for b in f_btns])
                 except Exception:
                     pass
 
             for fr, b in btns:
-                if limit > 0 and len(results) >= limit:
+                if _status_full(status_label):
                     return
                 seq = len(results) + 1
-                fname = f"{seq:03d}_{clean_fn(b['text'] or f'{insurer_id}_{seq}')}_약관.pdf"
-                save_path = pdf_dir / fname
-                if download and save_path.exists() and save_path.stat().st_size > 1000:
-                    results.append({"insurerId": insurer_id, "saleStatus": status_label, "productName": b["text"], "pdfUrl": "cached", "localPath": str(save_path), "bytes": save_path.stat().st_size})
-                    continue
+                status_dir = pdf_dir / status_label
+                status_dir.mkdir(parents=True, exist_ok=True)
+                tmp_save = status_dir / f".tmp_{seq}_{time.time_ns()}.pdf"
 
                 dl_url = b["href"] if ".pdf" in b["href"].lower() else ""
                 cap.captured_download_path = None
                 if not dl_url:
                     cap.captured_url = None
                     try:
-                        fr.evaluate(
-                            """(txt) => {
-                                const el = Array.from(document.querySelectorAll('a, button')).find(
-                                    e => (e.textContent || e.getAttribute('title') || '').replace(/\\s+/g, ' ').trim() === txt
-                                );
-                                if (el) el.click();
-                            }""",
-                            b["text"],
-                        )
+                        fr.locator("a, button").nth(b["idx"]).click(force=True, timeout=5000)
                         for _ in range(16):
                             if cap.captured_url or cap.captured_download_path:
                                 break
                             page.wait_for_timeout(250)
+                        for extra_p in page.context.pages[1:]:
+                            try:
+                                extra_p.close()
+                            except Exception:
+                                pass
                     except Exception:
                         pass
                     dl_url = cap.captured_url or ""
@@ -593,9 +700,11 @@ class SelfHealer:
                     dl_bytes = cap.captured_download_path.read_bytes()
                     cap.captured_download_path.unlink(missing_ok=True)
                     if dl_bytes[:4] == b"%PDF":
-                        save_path.write_bytes(dl_bytes)
-                        results.append({"insurerId": insurer_id, "saleStatus": status_label, "productName": b["text"], "pdfUrl": dl_url or "browser_download", "localPath": str(save_path), "bytes": len(dl_bytes)})
-                        print(f"  [{insurer_id}:{status_label}] ({seq}) 저장: {fname} ({len(dl_bytes):,} bytes)")
+                        tmp_save.write_bytes(dl_bytes)
+                        final_path, pdf_title = finalize_named_pdf(tmp_save, status_label, b["text"] or f"{insurer_id}_{seq}")
+                        results.append({"insurerId": insurer_id, "saleStatus": status_label, "productName": pdf_title, "pdfUrl": dl_url or "browser_download", "localPath": str(final_path), "bytes": len(dl_bytes)})
+                        status_counts[status_label] = status_counts.get(status_label, 0) + 1
+                        print(f"  [{insurer_id}:{status_label}] ({seq}) 저장: {status_label}/{final_path.name} ({len(dl_bytes):,} bytes)")
                         continue
 
                 if dl_url and not dl_url.startswith("http"):
@@ -606,18 +715,35 @@ class SelfHealer:
 
                 item: dict[str, Any] = {"insurerId": insurer_id, "saleStatus": status_label, "productName": b["text"], "pdfUrl": dl_url}
                 if download:
-                    ok, _st, size = stream_fn(sess, dl_url, save_path)
+                    ok, _st, size = stream_fn(sess, dl_url, tmp_save)
                     if ok:
-                        item["localPath"] = str(save_path)
+                        final_path, pdf_title = finalize_named_pdf(tmp_save, status_label, b["text"] or f"{insurer_id}_{seq}")
+                        item["productName"] = pdf_title
+                        item["localPath"] = str(final_path)
                         item["bytes"] = size
-                        print(f"  [{insurer_id}:{status_label}] ({seq}) 저장: {fname} ({size:,} bytes)")
+                        results.append(item)
+                        status_counts[status_label] = status_counts.get(status_label, 0) + 1
+                        print(f"  [{insurer_id}:{status_label}] ({seq}) 저장: {status_label}/{final_path.name} ({size:,} bytes)")
+                    else:
+                        tmp_save.unlink(missing_ok=True)
                     time.sleep(delay_sec)
-                results.append(item)
+                else:
+                    results.append(item)
+                    status_counts[status_label] = status_counts.get(status_label, 0) + 1
 
         for entry_url in list(dict.fromkeys(entry_urls)):
+            if _status_full("판매중") and _status_full("판매중지"):
+                break
             try:
                 page.goto(entry_url, wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(2000)
+                sel = page.locator("select:visible").first
+                if sel.count() > 0 and sel.locator("option", has_text="전체").count() > 0:
+                    try:
+                        sel.select_option(label="전체")
+                        page.wait_for_timeout(1000)
+                    except Exception:
+                        pass
             except Exception:
                 continue
 
@@ -627,53 +753,97 @@ class SelfHealer:
                 sess.cookies.set(c["name"], c["value"], domain=c.get("domain", ""))
 
             for hint in click_hints:
-                loc = page.locator("a:visible, button:visible").filter(has_text=hint)
-                if loc.count() > 0:
+                if _status_full("판매중") and _status_full("판매중지"):
+                    break
+                if hint.startswith("JS:"):
                     try:
-                        loc.first.click()
+                        page.evaluate(hint[3:])
                         page.wait_for_timeout(1500)
+                        collect_frames(sess, "판매중")
                     except Exception:
                         pass
+                else:
+                    loc = page.locator("a:visible, button:visible").filter(has_text=hint)
+                    if loc.count() > 0:
+                        try:
+                            loc.first.click()
+                            page.wait_for_timeout(1500)
+                            collect_frames(sess, "판매중")
+                        except Exception:
+                            pass
 
-            for status_label, tab_kw in (("판매중", "판매상품"), ("판매중지", "판매중지")):
-                tab_loc = page.locator("a:visible, button:visible").filter(has_text=tab_kw)
-                if status_label == "판매중지" and tab_loc.count() > 0:
+            # 열린 페이지의 제목·큰제목(h1~h3)에 '판매중지'가 있으면 판매중지 폴더로만 분류
+            try:
+                is_stop_page = bool(
+                    page.evaluate(
+                        "() => /판매\\s*중지/.test((document.title || '') + ' ' + Array.from(document.querySelectorAll('h1,h2,h3,.tit,.title')).map(e => e.textContent || '').join(' '))"
+                    )
+                )
+            except Exception:
+                is_stop_page = False
+            status_plan = (("판매중지", r"판매\s*중지"),) if is_stop_page else (("판매중", r"판매상품|판매\s*중"), ("판매중지", r"판매\s*중지"))
+            # 판매중 / 판매중지 각각의 탭 또는 메뉴를 순회해 상태별 limit 만큼 수집
+            for status_label, tab_re in status_plan:
+                if _status_full(status_label):
+                    continue
+                tab_loc = page.locator("a:visible, button:visible").filter(has_text=re.compile(tab_re))
+                if status_label == "판매중지":
+                    tab_loc = page.locator("a:visible, button:visible").filter(has_text=re.compile(r"판매\s*중지"))
+                if tab_loc.count() > 0 and (status_label == "판매중지" or not results):
                     try:
                         tab_loc.first.click()
+                        # 탭 클릭으로 새 페이지가 열릴 때 로딩 완료까지 대기
+                        try:
+                            page.wait_for_load_state("domcontentloaded", timeout=8000)
+                        except Exception:
+                            pass
                         page.wait_for_timeout(1500)
                     except Exception:
                         pass
 
                 collect_frames(sess, status_label)
-                if limit > 0 and len(results) >= limit:
-                    break
+                if _status_full(status_label):
+                    continue
 
-                d1_cnt = min(page.locator("#depth1 a:visible").count(), 5)
+                d1_sel = "#depth1 a:visible" if page.locator("#depth1 a:visible").count() > 0 else ".step.s1 a:visible"
+                raw_d1 = page.locator(d1_sel).count()
+                d1_cnt = raw_d1 if limit == 0 else min(raw_d1, 3)
                 for d1 in range(d1_cnt):
+                    if _status_full(status_label):
+                        break
                     try:
-                        page.locator("#depth1 a:visible").nth(d1).click()
-                        page.wait_for_timeout(1000)
-                        collect_frames(sess, status_label)
-                        d2_cnt = min(page.locator("#depth2 a:visible").count(), 5)
-                        for d2 in range(d2_cnt):
-                            page.locator("#depth2 a:visible").nth(d2).click()
-                            page.wait_for_timeout(1000)
+                        el1 = page.locator(d1_sel).nth(d1)
+                        print(f"  [탐색:{insurer_id}:{status_label}] 1단계 클릭: {(el1.inner_text() or '').strip()}")
+                        el1.click()
+                        page.wait_for_timeout(1200)
+                        d2_sel = next((s for s in ("#depth2 a:visible", "#product_gubun a:visible", ".step.s2 a:visible", ".step.s2 button:visible") if page.locator(s).count() > 0), "")
+                        if not d2_sel:
                             collect_frames(sess, status_label)
-                            d3_cnt = min(page.locator("#depth3 a:visible").count(), 5)
-                            for d3 in range(d3_cnt):
-                                page.locator("#depth3 a:visible").nth(d3).click()
-                                page.wait_for_timeout(1000)
-                                collect_frames(sess, status_label)
-                                if limit > 0 and len(results) >= limit:
-                                    break
-                            if limit > 0 and len(results) >= limit:
+                            continue
+                        raw_d2 = page.locator(d2_sel).count()
+                        d2_cnt = raw_d2 if limit == 0 else min(raw_d2, 2)
+                        for d2 in range(d2_cnt):
+                            if _status_full(status_label):
                                 break
+                            page.locator(d2_sel).nth(d2).click()
+                            page.wait_for_timeout(1200)
+                            d3_sel = next((s for s in ("#depth3 a:visible", "#product_list a:visible", ".step.s3 a:visible", ".step.s3 button:visible") if page.locator(s).count() > 0), "")
+                            if not d3_sel:
+                                collect_frames(sess, status_label)
+                                continue
+                            raw_d3 = page.locator(d3_sel).count()
+                            d3_cnt = raw_d3 if limit == 0 else min(raw_d3, 3)
+                            for d3 in range(d3_cnt):
+                                if _status_full(status_label):
+                                    break
+                                page.locator(d3_sel).nth(d3).click()
+                                page.wait_for_timeout(1000)
+                                if page.locator("#date_list a:visible").count() > 0:
+                                    page.locator("#date_list a:visible").first.click()
+                                    page.wait_for_timeout(1000)
+                                collect_frames(sess, status_label)
                     except Exception:
                         pass
-                    if limit > 0 and len(results) >= limit:
-                        break
-            if results:
-                break
 
         return results
 
@@ -734,6 +904,7 @@ class SelfHealer:
         prompt = (
             "실패한 프로그램/함수의 오류를 분석해 최소 수정안을 JSON으로만 반환하세요.\n"
             "가능하면 소스에서 정확히 일치하는 replace_old와 수정 코드 replace_new를 함께 제시하세요.\n"
+            "단, '0건 수집' 웹 탐색 진단에서는 err_obj나 로깅/예외 생성 코드를 수정하지 말고 click_texts, js_actions, new_url만 처방하세요.\n"
             f"목표: {goal}\n명령: {cmd}\n오류:\n{error_text[:1800]}\n"
             f"Tavily 참고: {json.dumps(tavily_hits, ensure_ascii=False)[:1000]}\n"
             f"소스:\n{src_excerpt}\n"
@@ -744,7 +915,8 @@ class SelfHealer:
             if cmd and diag.get("fixed_cmd") and _is_safe_cmd(diag["fixed_cmd"]):
                 new_cmd = diag["fixed_cmd"]
                 actions.append(f"명령 수정: {new_cmd}")
-            if script_file and script_file.exists() and diag.get("replace_old") and diag.get("replace_new"):
+            # '0건 수집' 진단 중 진단용 err_obj/RuntimeError 코드 자체를 오수정하는 사고 방지
+            if script_file and script_file.exists() and diag.get("replace_old") and diag.get("replace_new") and not ("0건 수집" in error_text and "err_obj" in str(diag.get("replace_old"))):
                 src = script_file.read_text(encoding="utf-8")
                 old_s, new_s = str(diag["replace_old"]), str(diag["replace_new"])
                 if old_s not in src and old_s.strip() in src:
