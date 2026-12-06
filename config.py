@@ -165,7 +165,40 @@ BLIND_REVIEW_MODEL_DIGESTS = {
 
 # 🍃 MongoDB — JSON 형태 데이터 저장 (비정형 데이터, AI 결과 등)
 # 초등학생 설명: 서랍장처럼 뭐든 넣을 수 있는 창고예요!
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017")
+MONGODB_DEFAULT_PORT = "37017"  # 2026-11-22 LuckyBoys: 이 서버의 MongoDB 포트(기본 27017 아님)
+
+
+def build_mongo_uri(env=os.environ) -> str:
+    """MongoDB 접속 주소를 만든다 (2026-11-22, LuckyBoys 선택 B).
+
+    왜: .env에는 MONGODB_HOST·PORT·USER·PASSWORD만 있고 MONGO_URI가 없어서, 예전 코드는
+        인증 없는 고정 주소로 떨어졌다(이메일 RAG 에이전트가 .env의 포트·계정을 못 씀).
+    우선순위:
+      1) MONGO_URI가 있으면 그대로 쓴다(명시 값 우선, 기존 동작 유지).
+      2) MONGODB_HOST가 있으면 MONGODB_PORT(없으면 37017)와 조합한다.
+         MONGODB_USER·MONGODB_PASSWORD가 둘 다 있으면 URL 인코딩해 인증 정보로 넣는다
+         (common/database.py와 같은 형식: mongodb://user:pass@host:port/).
+      3) 아무 값도 없으면 mongodb://127.0.0.1:37017.
+    빈 문자열·공백뿐인 값은 '없음'으로 본다. 비밀번호는 로그에 남기지 않는다(반환값만 사용).
+    """
+    from urllib.parse import quote_plus  # 계정·비밀번호의 @ : / 같은 특수문자 보호
+
+    def value(name):
+        text = (env.get(name) or "").strip()
+        return text or None
+
+    explicit = value("MONGO_URI")
+    if explicit:
+        return explicit
+    host = value("MONGODB_HOST") or "127.0.0.1"
+    port = value("MONGODB_PORT") or MONGODB_DEFAULT_PORT
+    user, password = value("MONGODB_USER"), value("MONGODB_PASSWORD")
+    if value("MONGODB_HOST") and user and password:
+        return f"mongodb://{quote_plus(user)}:{quote_plus(password)}@{host}:{port}/"
+    return f"mongodb://{host}:{port}"
+
+
+MONGO_URI = build_mongo_uri()
 MONGO_DB  = os.getenv("MONGO_DB",  "vm_project")   # ← MariaDB와 동일한 이름!
 
 # DB 연결 시도 타임아웃 (밀리초 단위, 3000 = 3초)
@@ -334,7 +367,7 @@ HEALING_CHECK_INTERVAL = 60
 # 감시할 서비스 목록 (이름: 포트번호)
 MONITORED_SERVICES = {
     "flask":   8000,
-    "mongod":  27017,
+    "mongod":  37017,
     "mariadb": 3306,
 }
 
@@ -824,6 +857,12 @@ SPS_WEB_SEARCH = {
     "max_results_cap": 10,                    # 호출자가 더 달라고 해도 넘지 않는 상한(비용·토큰 억제)
     "max_query_chars": 500,                   # 검색어 길이 상한(잘못된 입력 차단)
     "onboard_query": "{company} {keyword} 공시실",   # 온보딩 검색어 틀(특정 사이트 이름 하드코딩 없음)
+    # 2026-11-15 LuckyBoys "A+B": 온보딩에서 '공식 사이트'로 보지 않을 호스트(도메인 끝 일치).
+    # 메리츠 실측: 검색 1·2위가 네이버 블로그라 start_urls 가 블로그로 잡혀 탐색·자기 수리가 모두 실패했다.
+    # 특정 회사가 아니라 블로그·카페·영상 같은 '제3자 글' 호스트 목록이다. 필요하면 여기만 고친다.
+    "onboard_excluded_hosts": ["blog.naver.com", "cafe.naver.com", "post.naver.com", "kin.naver.com",
+                               "tistory.com", "brunch.co.kr", "blog.daum.net", "cafe.daum.net",
+                               "youtube.com", "wikipedia.org", "namu.wiki"],
 }
 # 보험사뿐 아니라 공사/정부/복지관 등 공개 문서 수집에 같은 저장 설정을 사용합니다.
 SPS_DOCUMENT_DOWNLOAD_DIR = BASE_DIR / "downloaded_docs"
@@ -836,7 +875,7 @@ MULTI_PERSONA_OLLAMA_OUTPUT = 32768
 # SSH 대상은 중앙 설정으로 관리하고 비밀키는 경로로만 참조합니다.
 SPS_SSH_TARGETS = {
     "gpu": {
-        "host": os.getenv("SPS_GPU_SSH_HOST", "8.230.3.46"),   # 2026-11-16 AI 서버 재기동으로 IP 변경(이전 34.64.134.46)
+        "host": os.getenv("SPS_GPU_SSH_HOST", "34.64.144.124"),   # 2026-11-20 AI 서버 재기동으로 IP 변경(이전 34.64.49.150)
         "user": os.getenv("SPS_GPU_SSH_USER", "jeajea_park"),
         "port": int(os.getenv("SPS_GPU_SSH_PORT", "22")),
         "identity_file": os.getenv("SPS_GPU_SSH_IDENTITY_FILE", "/home/jeaje/.ssh/google_compute_engine"),
@@ -915,6 +954,52 @@ PUBLIC_DOCUMENT_COLLECTOR = {
     "service_user": os.getenv("SPS_COLLECTOR_SERVICE_USER", "jeaje"),
     "unit_prefix": "sps-collector-",
 }
+# 2026-11-21 LuckyBoys "수정사항 만나면 어떻게 하는지 로직으로, 고쳐질 때까지 반복": 증빙 규칙 반복 실행기 설정.
+# 사용처: harness/selffix/evidence_rule_loop.py. 탐색 실패 오류의 증빙 숫자로 규칙을 위에서부터 보고 첫 번째로 맞는 것을 쓴다.
+# - when  : [증빙 필드, 연산자(== > < >= <=), 값] 이 모두 맞아야 함
+#           필드: lists_found·clicked_lists·click_failures·best_score_max·notes·notes_json·notes_requests·
+#                 notes_popups·notes_url_changed·notes_skip (값이 없는 옛 오류는 -1)
+# - action: set  → PROFILE_AUTODISCOVER[setting] 을 op(add/mul)·value 로 바꾸되 max 를 넘지 않음(상한이면 이 규칙 건너뜀)
+#           stop → 옵션으로 못 고치는 유형. proposal 을 보고하고 멈춤(소스는 실행기가 고치지 않음)
+# - max_rounds: 사용자 결정 10회(무한 반복 방지)
+EVIDENCE_RULE_LOOP = {
+    "max_rounds": 10,
+    "report_dir": BASE_DIR / "harness/reports/evidence_rule_loop",
+    "rules": [
+        {"name": "popup_opened", "when": [["notes_popups", ">", 0]], "action": "stop",
+         "proposal": "클릭하면 새 창이 열림 → 새 창의 요청까지 따라가기(⑧, 소스 수정 필요)"},
+        {"name": "skip_link_clicked", "when": [["notes_skip", ">", 0], ["notes_json", "==", 0]], "action": "stop",
+         "proposal": "건너뛰기 링크만 맞아 클릭됨 → skip_link_keywords 요소를 클릭 후보에서 아예 제외(소스 수정 필요)"},
+        {"name": "no_lists_more_hops", "when": [["lists_found", "==", 0]], "action": "set",
+         "setting": "start_link_max_hops", "op": "add", "value": 3, "max": 14},
+        {"name": "click_failed_more_candidates", "when": [["click_failures", ">", 0], ["clicked_lists", "==", 0]],
+         "action": "set", "setting": "list_click_candidates", "op": "add", "value": 2, "max": 9},
+        {"name": "requests_but_no_json_wait_longer",
+         "when": [["clicked_lists", ">", 0], ["notes_json", "==", 0], ["notes_requests", ">", 0]],
+         "action": "set", "setting": "click_wait_ms", "op": "mul", "value": 1.5, "max": 30000},
+        # 2026-11-21 "⑤": 클릭마다 JSON 이 오는데도 문서에 못 닿으면(10:42 clicked_lists=8) 깊이 한도를 늘리고, 상한이면 멈춤
+        {"name": "json_each_click_more_depth", "when": [["clicked_lists", ">", 0], ["notes_json", ">", 0]],
+         "action": "set", "setting": "max_depth", "op": "add", "value": 4, "max": 16},
+        {"name": "json_each_click_stop", "when": [["clicked_lists", ">", 0], ["notes_json", ">", 0]],
+         "action": "stop",
+         "proposal": "깊이를 끝까지 내려가도 문서 신호 없음 → failcapture_*.json 의 클릭 뒤 응답에서 약관 파일 키 확인 필요"},
+        {"name": "nothing_happened_more_candidates", "when": [["clicked_lists", ">", 0], ["notes_requests", "==", 0]],
+         "action": "set", "setting": "list_click_candidates", "op": "add", "value": 2, "max": 9},
+        # 2026-11-21 "②": 화면 일치 점수가 2점 이상일 때만 후보 수를 늘린다(06:59 후보 0개인데 늘려 효과 없음)
+        {"name": "low_match_more_candidates",
+         "when": [["lists_found", ">", 0], ["clicked_lists", "==", 0], ["best_score_max", ">=", 2]],
+         "action": "set", "setting": "list_click_candidates", "op": "add", "value": 2, "max": 9},
+        # 점수가 낮으면 시작 페이지가 목록 화면이 아님 → 메뉴 이동 한도를 늘려 더 따라간다(①과 함께 동작)
+        {"name": "weak_match_more_hops",
+         "when": [["lists_found", ">", 0], ["clicked_lists", "==", 0], ["best_score_max", "<", 2]],
+         "action": "set", "setting": "start_link_max_hops", "op": "add", "value": 3, "max": 14},
+        # 이동 한도가 상한인데도 낮으면 옵션으로는 못 고침 → 제안과 함께 멈춤
+        {"name": "weak_match_stop",
+         "when": [["lists_found", ">", 0], ["clicked_lists", "==", 0], ["best_score_max", "<", 2]],
+         "action": "stop",
+         "proposal": "메뉴를 끝까지 따라가도 화면과 맞는 목록이 없음 → 시작 주소(온보딩 검색)·start_link_keywords 점검 필요"},
+    ],
+}
 # 수집 프로파일 자동 탐색기(FastAPI/LangGraph/Agent_Import_PFDs/profile_autodiscover.py) 설정. 2026-10-25 추가.
 # - 브라우저(Playwright)로 시작 페이지를 클릭하며 요청을 기록 → 프로파일 추론 → PDF 1건 실검증.
 # - max_depth: 목록을 몇 단계까지 클릭해 내려갈지 / click_wait_ms: 클릭 후 다음 요청을 기다리는 시간
@@ -922,6 +1007,21 @@ PUBLIC_DOCUMENT_COLLECTOR = {
 # - work_subdir: config.OUTPUT_PATH 아래 캡처·후보·증빙 저장 폴더
 PROFILE_AUTODISCOVER = {
     "max_depth": 8,
+    # 2026-11-18 LuckyBoys "A안": 목록 클릭이 실패하면 점수>0 인 다음 후보를 이 개수까지 차례로 클릭해 본다.
+    "list_click_candidates": 3,
+    # 2026-11-19 LuckyBoys "②": 이 글자가 든 링크(건너뛰기 링크)는 클릭 후보 뒤로 미룬다(대소문자 무시).
+    "skip_link_keywords": ["바로가기", "skip"],
+    # 2026-11-21 LuckyBoys "①": 시작 페이지 목록 첫 항목과 화면 요소의 최고 점수가 이 값 미만이면 메뉴를 따라간다.
+    "start_link_min_score": 2,
+    # 2026-11-21 LuckyBoys "③": 키 이름에 이 글자가 있는 필드는 파일 필드로 본다(소문자, 대소문자 무시 비교).
+    # 값에 '.pdf' 가 없어도 이 필드 값에 문서 키워드('약관')가 있으면 문서 목록 신호·문서 값으로 쓴다.
+    "document_file_key_keywords": ["filenm", "file_nm", "filename", "filepth", "filepath", "fileurl"],
+    # 2026-11-22 "⑧": 파일명에 키워드 없는 .pdf 목록일 때 누를 '키워드 버튼' 최대 글자 수·최대 후보 수
+    "document_button_max_chars": 12,
+    "document_button_candidates": 3,
+    # 2026-11-22 "⑩": 문서 버튼 후보를 찾을 때 살펴볼 화면 요소(a/button/[onclick]) 최대 수
+    "document_button_label_max_chars": 30,   # 2026-11-22 "⑩-2": 라벨(title·alt·숨김 글자) 최대 글자 수
+    "document_button_scan_limit": 3000,   # 11/22 14:19 seen=400 상한 도달 → 3000
     "click_wait_ms": 10000,
     "page_timeout_ms": 45000,
     "max_elements": 3000,
@@ -937,6 +1037,14 @@ PROFILE_AUTODISCOVER = {
     "timeout_seconds": 45,
     "user_agent": "Mozilla/5.0 (SPS public disclosure collector)",
     "work_subdir": "insurance_docs/_autodiscover",
+    # 2026-11-15 LuckyBoys "A+B·일반화": 시작 페이지가 목록(JSON)을 부르지 않으면 같은 사이트 메뉴에서
+    # 이 글자가 들어간 링크로 옮겨 간다(앞일수록 우선). 특정 회사·URL 이 아니라 공시실 공통 메뉴 이름이다.
+    "start_link_keywords": ["상품목록", "판매상품", "상품공시", "공시실"],
+    # 2026-11-22: 시작 링크 후보에서 뺄 토글 글자(메뉴 펼치기/접기 버튼)
+    "start_link_skip_keywords": ["펼치기", "접기"],
+    # 옮겨 가는 최대 횟수. 메리츠 실측 경로 예: 안내(클릭 무반응) → 첫 화면 → 공시실 → 상품공시 → 상품목록 = 5
+    "start_link_max_hops": 5,
+    "start_link_max_links": 2000,      # 한 화면에서 모을 링크 수 상한
 }
 # 실행 도구(mcp_codex_apps_run_python_source) 위험 명령 승인 설정(harness/mcp/tools/command_approval.py). 2026-10-25 추가.
 # LuckyBoys: "승인 기능을 붙이고 무슨 명령어를 쓰는지 반드시 표시". 실행할 파일과 그 파일이 import하는 프로젝트 모듈에서
