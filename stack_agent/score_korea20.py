@@ -271,7 +271,12 @@ def points(value, cuts, cap) -> int:
     return cap * sum(value >= cut for cut in cuts) // 5
 
 
-def main() -> None:
+def main() -> list[dict]:
+    """20종목을 채점하고 JSON 한 줄씩 출력한 뒤 결과 목록을 돌려준다.
+
+    2026-12-07: 반환값을 추가했다. korea_daily_report.py 가 채점 로직을 복제하지 않고
+    이 함수를 그대로 재사용해 보고서를 만들기 위해서다. 출력 동작은 바뀌지 않았다.
+    """
     print(json.dumps(dict(keys={n: bool(os.getenv(n)) for n in KEY_NAMES},
                           run_at_kst=datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S'),
                           report=f'DART {YEAR} reprt {REPRT}(3분기보고서, 연결) / 배당 {DIV_YEAR} 사업보고서',
@@ -375,6 +380,7 @@ def main() -> None:
                                '이 숫자를 통과 건수로 쓰지 말 것. 금융지주 3종목은 지표 불일치로 '
                                '수요·이익·재무를 미확인(0점) 처리함.'),
                      ensure_ascii=False))
+    return results
 
 
 if __name__ == '__main__':
