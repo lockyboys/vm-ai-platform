@@ -1,5 +1,5 @@
 """
-File Story: korea_daily_report.py 의 3중 저장 결과를 MariaDB·MongoDB 양쪽에서 읽어 대조한다.
+File Story: korea_daily_report_agent.py 의 3중 저장 결과를 MariaDB·MongoDB 양쪽에서 읽어 대조한다.
 
 왜 필요한가:
     사용자 지침의 '증빙' 항목은 세 저장과 commit 을 실제로 확인했을 때만 완료로 인정한다.
@@ -16,6 +16,7 @@ File Story: korea_daily_report.py 의 3중 저장 결과를 MariaDB·MongoDB 양
 
 Change History:
     - 20261207 | CLAUDE | 최초 작성. 읽기 전용 대조만 수행.
+    - 20261208 | CLAUDE | korea_daily_report_agent.py 로 파일 이름이 바뀌어 import 를 고침.
 """
 
 import json
@@ -27,7 +28,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from common.database import CommonDatabase  # noqa: E402
-from stack_agent.korea_daily_report import COLLECTION, OBJECT_CODE, REPOSITORY_ROLE  # noqa: E402
+from stack_agent.korea_daily_report_agent import (COLLECTION, OBJECT_CODE,  # noqa: E402
+                                                  REPOSITORY_ROLE)
 
 
 def main() -> None:

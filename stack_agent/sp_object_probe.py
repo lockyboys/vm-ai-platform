@@ -3,7 +3,8 @@ File Story: 한국 20종목 일일 채점 보고서를 SPS 3중 저장(MariaDB +
             으로 바꾸기 전에, Repository 에 어떤 Object 가 이미 등록돼 있는지 사실만 조회한다.
 
 왜 필요한가:
-    - stack_agent/korea_daily_report.py 는 현재 MongoDB 에만 저장한다.
+    - 2026-12-07 당시 stack_agent/korea_daily_report.py 는 MongoDB 에만 저장했다.
+      (그 파일은 2026-12-08 에 korea_daily_report_agent.py 로 이름이 바뀌었고 3중 저장이 됐다.)
     - 3중 저장을 하려면 sp_object 에 (1) 컬렉션 Object, (2) MDB(MongoDB Database),
       (3) MCM(MongoDB Document Master), (4) EXECUTION_HISTORY 가 등록돼 있어야 한다.
       FastAPI/LangGraph/agent_memory.py 의 save() 가 그 네 가지를 쓰는 기준 구현이다.
