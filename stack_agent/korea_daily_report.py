@@ -16,14 +16,15 @@
 처리 순서
   1. score_korea20.main() 으로 20종목 채점 (DART + KIS, LLM 검색 없음)
   2. 사람이 읽는 요약문 생성
-  3. MongoDB 저장 (_id = 실행일, 같은 날 재실행 시 덮어씀)
+  3. SPS 3중 저장: MariaDB sp_execution_history + MongoDB 문서 + sp_object_execution_link
+     (MariaMongoWriteService 로 묶고, 세 저장이 모두 성공할 때만 MariaDB commit)
   4. 텔레그램 발송 후 message_id 를 같은 문서에 기록
 
 발송 규칙 (2026-12-07 사용자 승인)
 - common/common_function.py 의 send_telegram_message 로 요약문을 보낸다.
 - 텔레그램 길이 제한이 있어 3,800자 경계에서 줄 단위로 나눠 보낸다.
-- 중복 발송 방지: 같은 날짜 문서에 sent_message_ids 가 이미 있으면 보내지 않는다.
-  저장과 발송을 한 문서로 관리하므로 별도 표식 파일이 필요 없다.
+- 중복 발송 방지: 같은 run_date 문서에 sent_message_ids 가 이미 있으면 보내지 않는다.
+  _id 는 실행 시도 ID(execution_history_id)이므로 날짜 조회는 run_date 로 한다.
 - 저장이 실패하면 발송하지 않는다. 발송은 됐는데 기록이 없으면 다음 실행에서
   중복 발송이 되기 때문이다.
 
@@ -52,13 +53,32 @@ sys.path.insert(0, str(ROOT))
 
 import config  # noqa: E402
 from common.common_function import logger, send_telegram_message  # noqa: E402
-from common.database import CommonDatabase  # noqa: E402
+from common.database import (CommonDatabase, MariaMongoWriteService,  # noqa: E402
+                             reserve_document_master_id)
+from engine.common.repository_schema_guard import assert_schema_documented  # noqa: E402
+from engine.identifier import IdentifierCoordinator  # noqa: E402
 from stack_agent import score_korea20  # noqa: E402
 
 KST = ZoneInfo('Asia/Seoul')
-COLLECTION = 'stock_korea_daily_score'   # 날짜별 채점 결과 1건
+COLLECTION = 'stock_korea_daily_score'   # 실행 1회당 채점 결과 문서 1건
 PASS_LINE = 70
 CHUNK_LIMIT = 3800                       # 텔레그램 1건 길이 여유값
+
+# --- SPS 3중 저장용 상수 (2026-12-07 사용자 지침) -------------------------------
+# 이 컬렉션의 sp_object. register_korea_score_object.py 로 등록했다.
+OBJECT_CODE = 'MONGODB_STOCK_KOREA_DAILY_SCORE'
+PROGRAM_ID = 'KOREA_DAILY_SCORE_REPORT'
+ACTOR = 'Luckyboys'
+CLIENT_IP = '127.0.0.1'
+# Object 메타데이터를 읽는 Repository 역할. MongoDB 는 별도 연결을 쓴다.
+REPOSITORY_ROLE = 'STORY'
+# 3중 저장이 손대는 테이블. COMMENT 문서화 여부를 매 실행 앞에서 검증한다.
+GUARDED_TABLES = ('sp_object', 'sp_execution_history', 'sp_object_execution_link')
+
+
+def now_kst() -> datetime:
+    """저장·로그 타임스탬프는 KST 를 쓴다."""
+    return datetime.now(KST)
 
 
 def build_report(results: list[dict], asof: str) -> str:
@@ -95,30 +115,199 @@ def build_report(results: list[dict], asof: str) -> str:
     return '\n'.join(lines)
 
 
-def get_collection():
-    """공통 모듈을 통해 컬렉션을 얻는다. MongoClient 를 직접 만들지 않는다.
+def open_mongodb() -> CommonDatabase:
+    """MongoDB 전용 공통 DB 객체를 연다. MongoClient 를 직접 만들지 않는다.
 
     connect_mariadb=False 가 반드시 필요하다. 기본값(True)이면 생성자가
     database_role='STORY_PLATFORM' 의 MariaDB 설정을 찾다가
     ValueError: Database role is not registered 로 실패한다(2026-12-07 실행에서 확인).
-    이 보고서는 MongoDB 만 쓰므로 Mongo 연결만 켠다.
+    MariaDB 는 REPOSITORY_ROLE 로 따로 연다.
     """
-    return CommonDatabase(connect_mariadb=False,
-                          connect_mongodb=True).get_collection(COLLECTION)
+    return CommonDatabase(connect_mariadb=False, connect_mongodb=True)
 
 
-def already_sent(document_id: str) -> list:
-    """오늘 문서에 발송 기록이 있으면 그 message_id 목록을 돌려준다(중복 발송 방지)."""
-    existing = get_collection().find_one({'_id': document_id}) or {}
-    return list(existing.get('sent_message_ids') or [])
+def already_sent(run_date: str) -> list:
+    """같은 날 이미 발송했는지 확인해 그 message_id 목록을 돌려준다(중복 발송 방지).
+
+    _id 는 실행 시도 ID 이므로 날짜로 찾을 수 없다. run_date 로 찾는다.
+    _id 가 날짜였던 2026-12-07 이전 문서도 같은 날 중복 발송을 막아야 하므로
+    legacy 형태(_id = 날짜)도 함께 본다. 과거 문서는 고치지 않고 그대로 둔다.
+    """
+    mongodb = open_mongodb()
+    try:
+        collection = mongodb.get_collection(COLLECTION)
+        for row in collection.find({'$or': [{'run_date': run_date}, {'_id': run_date}]}):
+            sent = list(row.get('sent_message_ids') or [])
+            if sent:
+                return sent
+        return []
+    finally:
+        mongodb.close()
 
 
-def save_to_mongo(document: dict) -> dict:
-    """채점 결과 문서 1건을 upsert 한다. _id 가 실행일이라 같은 날은 덮어쓴다."""
-    result = get_collection().replace_one({'_id': document['_id']}, document, upsert=True)
-    return dict(db=getattr(config, 'MONGO_DB', '미확인'), collection=COLLECTION,
-                matched=result.matched_count, upserted=bool(result.upserted_id),
-                document_id=document['_id'])
+def registered_objects(repository: CommonDatabase, object_codes: tuple) -> dict:
+    """3중 저장에 필요한 sp_object 메타데이터를 읽는다.
+
+    값을 코드에 적지 않고 Repository 에서 읽는다. 하나라도 없으면 멈춘다.
+    없는데 INSERT 를 시도하면 FK(fk_sp_object_execution_attempt_object)로 실패한다.
+    """
+    placeholders = ', '.join(['%s'] * len(object_codes))
+    rows = repository.fetch_all(
+        f"""SELECT object_id, object_code, object_name, object_level,
+                   identifier_target_code, target_identifier_field,
+                   sequence_scope_code, sequence_length, business_code, domain_code
+            FROM sp_object
+            WHERE object_code IN ({placeholders})
+              AND active_yn = 'Y' AND status_code = 'ACTIVE' AND deleted_dt IS NULL""",
+        tuple(object_codes),
+    )
+    found = {row['object_code']: row for row in rows}
+    missing = [code for code in object_codes if code not in found]
+    if missing:
+        raise RuntimeError(f'sp_object 등록이 먼저 필요하다: {missing}')
+    return found
+
+
+def next_execution_history_id(repository: CommonDatabase, history_class: dict) -> str:
+    """실행 이력 ID 를 IdentifierCoordinator 로 발급한다.
+
+    FastAPI/LangGraph/agent_memory.py 의 _next_execution_id 와 같은 절차다.
+    이 값이 sp_execution_history.execution_history_id,
+    sp_object_execution_link.object_attempt_id, MongoDB 문서의 _id 로 함께 쓰인다.
+    """
+    column = repository.fetch_one(
+        """SELECT character_maximum_length FROM information_schema.columns
+           WHERE table_schema = %s AND table_name = %s AND column_name = %s""",
+        (repository.database_name, 'sp_execution_history', 'execution_history_id'),
+    )
+    if not column or not column.get('character_maximum_length'):
+        raise RuntimeError('sp_execution_history.execution_history_id 메타데이터 없음')
+
+    coordinator = IdentifierCoordinator(repository)
+    request, prepared = coordinator.prepare_registered_object(
+        object_metadata=history_class, created_by=ACTOR, updated_by=ACTOR,
+        client_ip=CLIENT_IP, program_id=PROGRAM_ID,
+    )
+    coordinator.acquire(prepared)
+    try:
+        repository.begin()
+        try:
+            identifier = coordinator.resolve(
+                request=request, prepared=prepared,
+                maximum_length=int(column['character_maximum_length']),
+            ).identifier
+            repository.commit()
+            return identifier
+        except Exception:
+            repository.rollback()
+            raise
+    finally:
+        coordinator.release(prepared)
+
+
+def save_triple(document: dict) -> dict:
+    """MariaDB 실행이력 + MongoDB 문서 + sp_object_execution_link 를 3중 저장한다.
+
+    사용자 지침의 '실행 저장' 흐름이다.
+      6. MariaMongoWriteService 시작
+      7. sp_execution_history, MongoDB 문서, sp_object_execution_link 를 같은 writer 로 입력
+      8. 세 저장이 모두 성공하면 MariaDB commit
+    실패하면 MariaDB rollback 과 MongoDB 보상 삭제가 일어난다(MariaMongoWriteService.__exit__).
+    부분 성공은 보고하지 않는다.
+
+    문서에 넣는 키(사용자 지침):
+      - sp_object_execution_link 의 mongodb_database_id / mongodb_collection_id /
+        mongodb_document_master_id 를 MongoDB 문서에도 같은 값으로 넣어 대조할 수 있게 한다.
+      - 감사 필드는 생성 시 created_dt / created_by / client_ip / program_id 만 넣는다.
+        updated_* 와 deleted_* 는 실제 수정·삭제가 일어날 때만 넣는다(의미 없는 null 금지).
+    """
+    repository = CommonDatabase(database_role=REPOSITORY_ROLE, connect_mongodb=False)
+    mongodb = open_mongodb()
+    try:
+        # 매 실행 앞에서 COMMENT 문서화 여부를 검증한다.
+        assert_schema_documented(repository, repository.database_name, GUARDED_TABLES)
+
+        objects = registered_objects(
+            repository, (OBJECT_CODE, 'MDB', 'MCM', 'EXECUTION_HISTORY'))
+        collection_object = objects[OBJECT_CODE]
+        database_object = objects['MDB']
+        master_object = objects['MCM']
+
+        # 실행 시도 ID. MongoDB _id 와 link 의 object_attempt_id 로 같이 쓴다.
+        attempt_id = next_execution_history_id(repository, objects['EXECUTION_HISTORY'])
+        # Level 4 문서 ID. MCM 클래스 ID 를 재사용하지 않는다(common/database.py 규칙).
+        document_master_id = reserve_document_master_id(
+            repository, master_object, ACTOR, CLIENT_IP, PROGRAM_ID)
+
+        created_dt = now_kst()
+        document.update({
+            '_id': attempt_id,
+            'mongodb_database_id': database_object['object_id'],
+            'mongodb_collection_id': collection_object['object_id'],
+            'mongodb_document_master_id': document_master_id,
+            'created_dt': created_dt,
+            'created_by': ACTOR,
+            'client_ip': CLIENT_IP,
+            'program_id': PROGRAM_ID,
+        })
+
+        with MariaMongoWriteService(repository, mongodb) as writer:
+            # 7-1 실행 이력을 RUNNING 으로 먼저 남긴다.
+            writer.execute_verified_mariadb(
+                """INSERT INTO sp_execution_history
+                   (execution_history_id, trace_id, engine_code, object_code,
+                    object_id, generated_identifier, repository_status_code,
+                    mongodb_status_code, execution_status_code, history_status_code,
+                    created_by, program_id, client_ip)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (attempt_id, attempt_id, 'OBJECT_RUNTIME', OBJECT_CODE,
+                 collection_object['object_id'], document_master_id, 'READY', 'READY',
+                 'RUNNING', 'READY', ACTOR, PROGRAM_ID, CLIENT_IP),
+                expected_affected_rows=1,
+            )
+
+            # 7-2 MongoDB 문서. 실패 시 이 문서만 보상 삭제된다.
+            writer.insert_mongodb_document(
+                collection_name=COLLECTION, document=document,
+                compensation_filter={'_id': attempt_id},
+            )
+
+            # 7-3 실행 링크. MongoDB 문서와 Repository Object 를 잇는다.
+            writer.execute_verified_mariadb(
+                """INSERT INTO sp_object_execution_link
+                   (object_attempt_id, object_id, target_object_id,
+                    execution_link_type_code, mongodb_database_id,
+                    mongodb_collection_id, mongodb_document_master_id,
+                    created_by, client_ip, program_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (attempt_id, collection_object['object_id'], master_object['object_id'],
+                 'MONGODB', database_object['object_id'], collection_object['object_id'],
+                 document_master_id, ACTOR, CLIENT_IP, PROGRAM_ID),
+                expected_affected_rows=1,
+            )
+
+            # 7-4 세 저장이 끝났으므로 실행 이력을 SUCCESS 로 갱신한다.
+            writer.execute_verified_mariadb(
+                """UPDATE sp_execution_history
+                   SET repository_status_code = %s, mongodb_status_code = %s,
+                       execution_status_code = %s, history_status_code = %s,
+                       updated_by = %s, updated_dt = CURRENT_TIMESTAMP
+                   WHERE execution_history_id = %s""",
+                ('SUCCESS', 'SUCCESS', 'SUCCESS', 'SAVED', ACTOR, attempt_id),
+                expected_affected_rows=1,
+            )
+        # 8. with 블록을 정상 종료하면 MariaDB commit 이 끝난 상태다.
+
+        return dict(db=getattr(config, 'MONGO_DB', '미확인'), collection=COLLECTION,
+                    document_id=attempt_id,
+                    execution_history_id=attempt_id,
+                    object_attempt_id=attempt_id,
+                    mongodb_database_id=database_object['object_id'],
+                    mongodb_collection_id=collection_object['object_id'],
+                    mongodb_document_master_id=document_master_id)
+    finally:
+        mongodb.close()
+        repository.close()
 
 
 def split_message(text: str) -> list[str]:
@@ -158,8 +347,8 @@ def main() -> None:
                         help='채점과 출력만 하고 저장·발송을 하지 않는다')
     args = parser.parse_args()
 
-    now = datetime.now(KST)
-    document_id = now.date().isoformat()
+    now = now_kst()
+    run_date = now.date().isoformat()
     logger.info('korea_daily_report 시작 preview=%s', args.preview)
 
     # score_korea20.main() 이 채점 JSON 을 한 줄씩 찍고 결과 목록을 돌려준다(로직 복제 없음).
@@ -173,8 +362,9 @@ def main() -> None:
     report = build_report(results, now.strftime('%Y-%m-%d %H:%M:%S'))
     print(report)
 
+    # _id 는 save_triple 이 실행 시도 ID 로 채운다. 여기서는 날짜 키만 넣는다.
     document = dict(
-        _id=document_id,
+        run_date=run_date,
         run_at_kst=now.strftime('%Y-%m-%d %H:%M:%S'),
         pass_line=PASS_LINE,
         scored=len(results),
@@ -193,21 +383,21 @@ def main() -> None:
                          ensure_ascii=False))
         return
 
-    # 발송 이력을 먼저 확인한다. 저장으로 문서를 덮어쓰기 전에 읽어야 한다.
+    # 같은 날 발송 이력을 먼저 확인한다. 저장 전에 읽어야 중복 발송을 막을 수 있다.
     try:
-        previous = already_sent(document_id)
+        previous = already_sent(run_date)
     except Exception as exc:
         logger.exception('korea_daily_report 발송 이력 조회 실패')
         print(json.dumps(dict(saved=False, sent=False, error_type=type(exc).__name__,
                               error=str(exc)[:200]), ensure_ascii=False))
         raise SystemExit(1)
-    document['sent_message_ids'] = previous   # 이전 기록을 보존한 채로 저장한다
 
     try:
-        saved = save_to_mongo(document)
+        saved = save_triple(document)
     except Exception as exc:
-        # 저장이 실패하면 발송하지 않는다. 기록 없는 발송은 다음 실행에서 중복이 된다.
-        logger.exception('korea_daily_report 저장 실패 — 발송하지 않음')
+        # 3중 저장이 실패하면 MariaDB rollback 과 MongoDB 보상 삭제가 끝난 상태다.
+        # 저장이 없으면 발송하지 않는다. 기록 없는 발송은 다음 실행에서 중복이 된다.
+        logger.exception('korea_daily_report 3중 저장 실패 — 발송하지 않음')
         print(json.dumps(dict(saved=False, sent=False, error_type=type(exc).__name__,
                               error=str(exc)[:200]), ensure_ascii=False))
         raise SystemExit(1)
@@ -215,7 +405,8 @@ def main() -> None:
     if previous:
         logger.info('korea_daily_report 오늘 이미 발송됨 %s — 재발송하지 않음', previous)
         print(json.dumps(dict(saved=True, sent=False, reason='오늘 이미 발송됨',
-                              sent_message_ids=previous, **saved), ensure_ascii=False))
+                              previous_sent_message_ids=previous, **saved),
+                         ensure_ascii=False))
         return
 
     try:
@@ -226,11 +417,18 @@ def main() -> None:
                               error=str(exc)[:200], **saved), ensure_ascii=False))
         raise SystemExit(1)
 
-    # 발송에 성공한 message_id 를 같은 문서에 기록해 다음 실행의 중복 발송을 막는다.
-    get_collection().update_one({'_id': document_id},
-                                {'$set': {'sent_message_ids': sent_ids,
-                                          'sent_at_kst': datetime.now(KST)
-                                          .strftime('%Y-%m-%d %H:%M:%S')}})
+    # 발송 성공을 같은 문서에 기록한다. 실제 수정이므로 updated_* 도 함께 넣는다
+    # (생성 때는 updated_* 를 넣지 않는다 — 의미 없는 null 금지).
+    mongodb = open_mongodb()
+    try:
+        mongodb.get_collection(COLLECTION).update_one(
+            {'_id': saved['document_id']},
+            {'$set': {'sent_message_ids': sent_ids,
+                      'sent_at_kst': now_kst().strftime('%Y-%m-%d %H:%M:%S'),
+                      'updated_dt': now_kst(),
+                      'updated_by': ACTOR}})
+    finally:
+        mongodb.close()
     logger.info('korea_daily_report 발송 완료 %s', sent_ids)
     print(json.dumps(dict(saved=True, sent=True, sent_message_ids=sent_ids, **saved),
                      ensure_ascii=False))
