@@ -13,12 +13,17 @@
         (MongoClient 를 직접 만들지 않는다. 접속·검증은 공통 모듈에 맡긴다)
 - 유틸: common/common_function.py 의 logger, send_telegram_message
 
-처리 순서
-  1. score_korea20.main() 으로 20종목 채점 (DART + KIS, LLM 검색 없음)
-  2. 사람이 읽는 요약문 생성
-  3. SPS 3중 저장: MariaDB sp_execution_history + MongoDB 문서 + sp_object_execution_link
-     (MariaMongoWriteService 로 묶고, 세 저장이 모두 성공할 때만 MariaDB commit)
-  4. 텔레그램 발송 후 message_id 를 같은 문서에 기록
+처리 순서 (LangGraph 그래프 노드)
+  score_stocks   : score_korea20.main() 으로 20종목 채점 (DART + KIS, LLM 검색 없음)
+  format_report  : 사람이 읽는 요약문 생성. preview 면 여기서 END
+  save_triple    : SPS 3중 저장 — MariaDB sp_execution_history + MongoDB 문서
+                   + sp_object_execution_link (MariaMongoWriteService 로 묶고,
+                   세 저장이 모두 성공할 때만 MariaDB commit).
+                   같은 날 이미 발송됐으면 여기서 END
+  send_telegram  : 텔레그램 발송 후 message_id 를 같은 문서에 기록
+
+실행 상태는 logs/korea_daily_report/checkpoints.sqlite 에 SqliteSaver 로 남는다.
+중단된 실행은 같은 thread_id 로 다시 호출하면 끝난 노드를 건너뛰고 이어서 돈다.
 
 발송 규칙 (2026-12-07 사용자 승인)
 - common/common_function.py 의 send_telegram_message 로 요약문을 보낸다.
@@ -41,10 +46,15 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from typing import TypedDict
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 # 프로젝트 루트(/data/vm_project)를 import 경로에 넣어 공통 config/common 모듈을 재사용한다.
@@ -341,8 +351,124 @@ def send_report(report: str) -> list:
     return sent
 
 
+# ---------------------------------------------------------------------------
+# LangGraph 에이전트 (2026-12-07 사용자 요청)
+# ---------------------------------------------------------------------------
+# 왜 그래프로 바꾸나:
+#   채점 → 본문 작성 → 3중 저장 → 발송은 단계마다 실패 지점이 다르고, 실패한 단계부터
+#   다시 돌려야 한다. 체크포인트가 있으면 재실행 때 이미 끝난 단계를 건너뛸 수 있다.
+#   stack_agent/global_stock_agent.py 의 그래프 규약(노드명·분기·SqliteSaver)을 그대로 따른다.
+class AgentState(TypedDict, total=False):
+    started_at: str          # 실행 시작 시각(ISO). 노드 사이에서 같은 시각을 쓴다.
+    preview: bool            # True 면 저장·발송을 하지 않는다.
+    run_date: str            # 실행일 YYYY-MM-DD. 중복 발송 판정 키.
+    results: list            # score_korea20.main() 의 채점 결과
+    report: str              # 사람이 읽는 본문. 미리보기와 실발송이 같은 본문을 쓴다.
+    previous_sent: list      # 같은 날 이미 발송된 message_id 목록
+    saved: dict              # save_triple() 결과(문서ID·링크 3키)
+    sent_message_ids: list   # 이번 실행에서 발송한 message_id 목록
+
+
+# 채점만 수행한다. DART·KIS 1차 자료만 쓰고 LLM 검색은 쓰지 않는다.
+def score_node(state: AgentState) -> dict:
+    """score_korea20.main() 을 호출해 20종목 채점 결과를 상태에 넣는다.
+
+    채점 로직을 복제하지 않는다. 결과가 0건이면 뒤 단계가 의미 없으므로 멈춘다.
+    """
+    results = score_korea20.main()
+    if not results:
+        raise RuntimeError('채점 결과 0건 — 저장·발송하지 않는다')
+    return {'results': results}
+
+
+# 미리보기와 실발송이 똑같이 쓰는 본문을 만든다.
+def report_node(state: AgentState) -> dict:
+    """채점 결과로 요약문을 만들고 표준출력에도 찍는다."""
+    started = datetime.fromisoformat(state['started_at'])
+    report = build_report(state['results'], started.strftime('%Y-%m-%d %H:%M:%S'))
+    print(report)
+    return {'report': report}
+
+
+# MariaDB 실행이력 + MongoDB 문서 + sp_object_execution_link 를 한 번에 저장한다.
+def save_node(state: AgentState) -> dict:
+    """3중 저장을 수행하고, 같은 날 발송 이력도 함께 읽어 상태에 남긴다.
+
+    발송 이력은 저장 전에 읽는다. 저장 뒤에 읽으면 이번 실행이 만든 문서를
+    '이미 발송됨'으로 오해할 수 있다.
+    """
+    started = datetime.fromisoformat(state['started_at'])
+    previous = already_sent(state['run_date'])
+    document = dict(
+        run_date=state['run_date'],
+        run_at_kst=started.strftime('%Y-%m-%d %H:%M:%S'),
+        pass_line=PASS_LINE,
+        scored=len(state['results']),
+        score70_only=sum(1 for r in state['results'] if r['total'] >= PASS_LINE),
+        hard_exclusion_applied=False,          # 스킬 2-2 미적용 사실을 문서에도 남긴다
+        selection_status='점수 상위 후보(선정 아님)',
+        value_pool='KODEX200 상위 30종목(업종 중앙값 아님)',
+        report=state['report'],
+        results=state['results'],
+    )
+    # 실패하면 save_triple 안에서 MariaDB rollback 과 MongoDB 보상 삭제가 끝난다.
+    # 예외를 그대로 올려 그래프를 멈춘다. 저장 없이 발송하지 않는다.
+    saved = save_triple(document)
+    logger.info('korea_daily_report 3중 저장 완료 %s', saved['document_id'])
+    return {'saved': saved, 'previous_sent': previous}
+
+
+# 텔레그램으로 보내고 그 결과를 같은 문서에 기록한다.
+def send_node(state: AgentState) -> dict:
+    """본문을 발송하고 message_id 를 저장 문서에 기록한다.
+
+    이 기록이 다음 실행의 중복 발송을 막는다. 실제 수정이므로 updated_* 를 함께 넣는다.
+    """
+    sent_ids = send_report(state['report'])
+    mongodb = open_mongodb()
+    try:
+        mongodb.get_collection(COLLECTION).update_one(
+            {'_id': state['saved']['document_id']},
+            {'$set': {'sent_message_ids': sent_ids,
+                      'sent_at_kst': now_kst().strftime('%Y-%m-%d %H:%M:%S'),
+                      'updated_dt': now_kst(),
+                      'updated_by': ACTOR}})
+    finally:
+        mongodb.close()
+    logger.info('korea_daily_report 발송 완료 %s', sent_ids)
+    return {'sent_message_ids': sent_ids}
+
+
+# 채점·본문 작성·3중 저장 노드를 연결하고 미리보기는 종료, 실발송은 전송 노드로 분기한다.
+def build_app(conn):
+    """채점 → 보고서 작성 → 3중 저장 → 실발송 노드를 연결하고 실행 상태를 SQLite에 저장한다.
+
+    분기 두 곳:
+      format_report 뒤 : preview 면 저장도 발송도 하지 않고 종료한다.
+      save_triple 뒤   : 같은 날 이미 발송했으면 저장만 남기고 종료한다(중복 발송 방지).
+    """
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, StateGraph
+    workflow = StateGraph(AgentState)
+    workflow.add_node('score_stocks', score_node)
+    workflow.add_node('format_report', report_node)
+    workflow.add_node('save_triple', save_node)
+    workflow.add_node('send_telegram', send_node)
+    workflow.set_entry_point('score_stocks')
+    workflow.add_edge('score_stocks', 'format_report')
+    workflow.add_conditional_edges('format_report', lambda s: 'preview' if s['preview'] else 'save',
+                                   {'preview': END, 'save': 'save_triple'})
+    workflow.add_conditional_edges('save_triple',
+                                   lambda s: 'skip' if s.get('previous_sent') else 'send',
+                                   {'skip': END, 'send': 'send_telegram'})
+    workflow.add_edge('send_telegram', END)
+    return workflow.compile(checkpointer=SqliteSaver(conn))
+
+
+# 실행 잠금을 잡고 SQLite 체크포인트를 열어 그래프를 실행하거나 중단된 지점에서 재개한다.
 def main() -> None:
-    parser = argparse.ArgumentParser(description='한국 20종목 채점 보고서(MongoDB 저장 + 텔레그램)')
+    parser = argparse.ArgumentParser(
+        description='한국 20종목 채점 보고서 에이전트(3중 저장 + 텔레그램)')
     parser.add_argument('--preview', action='store_true',
                         help='채점과 출력만 하고 저장·발송을 하지 않는다')
     args = parser.parse_args()
@@ -351,87 +477,49 @@ def main() -> None:
     run_date = now.date().isoformat()
     logger.info('korea_daily_report 시작 preview=%s', args.preview)
 
-    # score_korea20.main() 이 채점 JSON 을 한 줄씩 찍고 결과 목록을 돌려준다(로직 복제 없음).
-    results = score_korea20.main()
-    if not results:
-        logger.warning('korea_daily_report 채점 결과 0건 — 저장·발송하지 않는다')
-        print(json.dumps(dict(saved=False, sent=False, reason='채점 결과 0건'),
-                         ensure_ascii=False))
-        raise SystemExit(1)
+    state_dir = ROOT / 'logs' / 'korea_daily_report'
+    state_dir.mkdir(parents=True, exist_ok=True)
+    # 같은 시각에 두 번 돌면 발송이 겹치므로 배타 잠금을 잡는다. 이미 돌고 있으면 바로 끝낸다.
+    with (state_dir / 'run.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.warning('korea_daily_report 이미 실행 중 — 이번 호출은 건너뛴다')
+            print(json.dumps(dict(saved=False, sent=False, reason='이미 실행 중'),
+                             ensure_ascii=False))
+            return
 
-    report = build_report(results, now.strftime('%Y-%m-%d %H:%M:%S'))
-    print(report)
+        # 날짜별 실발송과 매번 새로 만드는 미리보기 기록을 구분한다.
+        thread_id = f'preview-{uuid4()}' if args.preview else f'daily-{run_date}'
+        config = {'configurable': {'thread_id': thread_id}}
+        with closing(sqlite3.connect(state_dir / 'checkpoints.sqlite',
+                                     check_same_thread=False)) as conn:
+            app = build_app(conn)
+            inputs = {'started_at': now.isoformat(), 'preview': args.preview,
+                      'run_date': run_date}
+            try:
+                # 중단된 실행이 있으면 inputs 대신 None 을 넘겨 그 지점에서 재개한다.
+                result = app.invoke(None if app.get_state(config).next else inputs, config)
+            except Exception as exc:
+                logger.exception('korea_daily_report 실패')
+                print(json.dumps(dict(saved=False, sent=False,
+                                      error_type=type(exc).__name__,
+                                      error=str(exc)[:200]), ensure_ascii=False))
+                raise SystemExit(1)
 
-    # _id 는 save_triple 이 실행 시도 ID 로 채운다. 여기서는 날짜 키만 넣는다.
-    document = dict(
-        run_date=run_date,
-        run_at_kst=now.strftime('%Y-%m-%d %H:%M:%S'),
-        pass_line=PASS_LINE,
-        scored=len(results),
-        score70_only=sum(1 for r in results if r['total'] >= PASS_LINE),
-        hard_exclusion_applied=False,          # 스킬 2-2 미적용 사실을 문서에도 남긴다
-        selection_status='점수 상위 후보(선정 아님)',
-        value_pool='KODEX200 상위 30종목(업종 중앙값 아님)',
-        report=report,
-        results=results,
-    )
-
-    if args.preview:
-        logger.info('korea_daily_report preview 모드 — 저장·발송 건너뜀')
-        print(json.dumps(dict(preview=True, saved=False, sent=False,
-                              reason='--preview 라 저장도 발송도 하지 않음'),
-                         ensure_ascii=False))
-        return
-
-    # 같은 날 발송 이력을 먼저 확인한다. 저장 전에 읽어야 중복 발송을 막을 수 있다.
-    try:
-        previous = already_sent(run_date)
-    except Exception as exc:
-        logger.exception('korea_daily_report 발송 이력 조회 실패')
-        print(json.dumps(dict(saved=False, sent=False, error_type=type(exc).__name__,
-                              error=str(exc)[:200]), ensure_ascii=False))
-        raise SystemExit(1)
-
-    try:
-        saved = save_triple(document)
-    except Exception as exc:
-        # 3중 저장이 실패하면 MariaDB rollback 과 MongoDB 보상 삭제가 끝난 상태다.
-        # 저장이 없으면 발송하지 않는다. 기록 없는 발송은 다음 실행에서 중복이 된다.
-        logger.exception('korea_daily_report 3중 저장 실패 — 발송하지 않음')
-        print(json.dumps(dict(saved=False, sent=False, error_type=type(exc).__name__,
-                              error=str(exc)[:200]), ensure_ascii=False))
-        raise SystemExit(1)
-
-    if previous:
-        logger.info('korea_daily_report 오늘 이미 발송됨 %s — 재발송하지 않음', previous)
-        print(json.dumps(dict(saved=True, sent=False, reason='오늘 이미 발송됨',
-                              previous_sent_message_ids=previous, **saved),
-                         ensure_ascii=False))
-        return
-
-    try:
-        sent_ids = send_report(report)
-    except Exception as exc:
-        logger.exception('korea_daily_report 발송 실패')
-        print(json.dumps(dict(saved=True, sent=False, error_type=type(exc).__name__,
-                              error=str(exc)[:200], **saved), ensure_ascii=False))
-        raise SystemExit(1)
-
-    # 발송 성공을 같은 문서에 기록한다. 실제 수정이므로 updated_* 도 함께 넣는다
-    # (생성 때는 updated_* 를 넣지 않는다 — 의미 없는 null 금지).
-    mongodb = open_mongodb()
-    try:
-        mongodb.get_collection(COLLECTION).update_one(
-            {'_id': saved['document_id']},
-            {'$set': {'sent_message_ids': sent_ids,
-                      'sent_at_kst': now_kst().strftime('%Y-%m-%d %H:%M:%S'),
-                      'updated_dt': now_kst(),
-                      'updated_by': ACTOR}})
-    finally:
-        mongodb.close()
-    logger.info('korea_daily_report 발송 완료 %s', sent_ids)
-    print(json.dumps(dict(saved=True, sent=True, sent_message_ids=sent_ids, **saved),
-                     ensure_ascii=False))
+            saved = result.get('saved') or {}
+            sent_ids = result.get('sent_message_ids') or []
+            previous = result.get('previous_sent') or []
+            print(json.dumps(dict(preview=args.preview,
+                                  saved=bool(saved),
+                                  sent=bool(sent_ids),
+                                  reason=('--preview 라 저장도 발송도 하지 않음' if args.preview
+                                          else '오늘 이미 발송됨' if previous and not sent_ids
+                                          else ''),
+                                  sent_message_ids=sent_ids,
+                                  previous_sent_message_ids=previous,
+                                  thread_id=thread_id,
+                                  **saved), ensure_ascii=False))
 
 
 if __name__ == '__main__':
