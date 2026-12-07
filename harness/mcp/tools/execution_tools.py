@@ -18,7 +18,24 @@ from common.common_function import ensure_dirs, logger
 from harness.mcp.tools.command_approval import approval_matches, command_names, scan
 
 PROJECT_ROOT = Path("/data/vm_project").resolve()
+# 실행 허용 폴더. 이 목록의 하위가 아닌 경로는 _resolve_source_path() 가 거부한다.
+# 2026-12-07 LuckyBoys 승인으로 stack_agent 를 추가했다(global_stock_agent.py 직접 실행용).
+# 폴더 단위 허용 목록이며 프로젝트 전체를 열지 않는다. 목록을 늘릴 때는 그 폴더에 부작용
+# (텔레그램 발송·서비스 재시작·시크릿 교체·DB 쓰기)이 있는 스크립트가 없는지 먼저 확인할 것.
 EXECUTION_ROOT = (PROJECT_ROOT / "FastAPI" / "LangGraph").resolve()
+# 2026-12-07 LuckyBoys 승인으로 crontab, crawler 를 추가했다.
+# ⚠ 주의: crontab/global_stock_agent.py 는 인자 없이 실행하면 main() 이 preview=False 로
+#   돌아 텔레그램 발송까지 진행한다. 허용 목록은 '실행 가능 여부'만 넓힐 뿐 발송을 막지 않는다.
+#   발송 부작용은 dry_run=False + execute_confirmed=True 를 사용자 승인 뒤에만 쓰는 호출 규칙이 막는다.
+EXECUTION_ROOTS = (
+    EXECUTION_ROOT,
+    (PROJECT_ROOT / "stack_agent").resolve(),
+    (PROJECT_ROOT / "crontab").resolve(),
+    (PROJECT_ROOT / "crawler").resolve(),
+)
+# 로컬 실행에서 허용하는 인자 목록. 부작용이 없는 미리보기·조회 인자만 둔다.
+# argv 전체 허용은 스크립트 동작을 외부에서 바꿀 수 있어 하지 않는다(--send·--force 류 차단).
+LOCAL_ARGV_ALLOWLIST = ("--preview",)
 # 실행 시간 상한은 두지 않고 양의 정수 여부만 검증한다.
 MAX_TIMEOUT_SECONDS = 3600
 MAX_OUTPUT_CHARS = 12000
@@ -35,8 +52,9 @@ def _resolve_source_path(path: str) -> Path:
     candidate = (PROJECT_ROOT / path).resolve()
     if candidate.suffix != ".py":
         raise ValueError("Only Python source files are allowed.")
-    if EXECUTION_ROOT not in candidate.parents:
-        raise ValueError("Execution is limited to FastAPI/LangGraph sources.")
+    # 허용 폴더 중 어느 하나의 하위여야 한다. 상위 경로 전체를 대조하므로 깊은 하위도 허용된다.
+    if not any(root in candidate.parents for root in EXECUTION_ROOTS):
+        raise ValueError("Execution is limited to FastAPI/LangGraph or stack_agent sources.")
     if not candidate.is_file():
         raise FileNotFoundError(f"Source file not found: {path}")
     return candidate
@@ -89,13 +107,23 @@ def mcp_codex_apps_run_python_source(
         # 조회는 실행 승인 없이 가능하며 작업 소스 경로를 반드시 대조한다.
         from harness.mcp.tools.source_execution_jobs import status
         return status(path, job_id)
-    if argv or ssh_operation != "hash":
+    # ssh_operation 은 원격 실행 전용이라 로컬 호출에서는 기본값("hash")이어야 한다.
+    if ssh_operation != "hash":
         raise ValueError("SSH arguments require ssh_target")
+    # 2026-12-07 LuckyBoys 승인: 로컬 실행에서도 허용 목록에 있는 인자만 통과시킨다.
+    # 이전에는 argv 가 있으면 무조건 막혀 --preview 를 쓸 수 없었다(2026-10-23 체크포인트 기록).
+    local_argv = list(argv or [])
+    rejected = [item for item in local_argv if item not in LOCAL_ARGV_ALLOWLIST]
+    if rejected:
+        raise ValueError(
+            f"허용되지 않은 인자입니다: {rejected}. 허용 목록: {list(LOCAL_ARGV_ALLOWLIST)}"
+        )
     source_path = _resolve_source_path(path)
     if type(timeout_seconds) is not int or timeout_seconds < 1:
         raise ValueError("timeout_seconds must be a positive integer")
     timeout = timeout_seconds
-    command = [sys.executable, str(source_path)]
+    # 허용 목록을 통과한 인자만 실제 명령에 붙인다. 이 줄이 없으면 argv 가 조용히 무시된다.
+    command = [sys.executable, str(source_path), *local_argv]
     # 실행 전에 항상 위험 명령을 찾아 표시한다(dry-run 포함).
     detected = scan(source_path, PROJECT_ROOT)
     names = command_names(detected)

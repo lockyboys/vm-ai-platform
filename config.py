@@ -907,10 +907,19 @@ STOCK_ANALYSIS = {
     "timeout": 15, "max_pages": 5, "request_interval": 0.6,
     "kis_base_url": "https://openapi.koreainvestment.com:9443",
     "kis_app_key_env": "KIS_APP_KEY", "kis_app_secret_env": "KIS_APP_SECRET",
-    # 필요한 두 시세 API만 허용합니다. 계좌 조회나 주문 API는 포함하지 않습니다.
+    # 필요한 시세 API만 허용합니다. 계좌 조회나 주문 API는 포함하지 않습니다.
+    # KR/US는 일봉 차트 조회, KR_PRICE는 현재가·PER·PBR·EPS·BPS 조회(주문 아님)입니다.
+    # ETF_COMPONENTS는 ETF 구성종목 시세 조회입니다. 069500(KODEX 200)에 쓰면
+    # KOSPI200 구성종목을 받을 수 있어, 가치 지표의 비교 모집단을 공개 지수로 둘 수 있습니다.
+    # 경로·TR ID는 KIS 개발자센터 '[국내주식] 기본시세 > ETF 구성종목시세'에서 확인한 값입니다(2026-12-07).
+    # stock_analysis.KisMarketData._request 는 이 dict의 values()와 (경로, TR ID)를
+    # 대조하므로, 여기에 없는 경로는 호출 자체가 차단됩니다.
     "kis_routes": {
         "KR": ("/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice", "FHKST03010100"),
         "US": ("/uapi/overseas-price/v1/quotations/dailyprice", "HHDFS76240000"),
+        "KR_PRICE": ("/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100"),
+        "ETF_COMPONENTS": ("/uapi/etfetn/v1/quotations/inquire-component-stock-price",
+                           "FHKST121600C0"),
     },
 }
 # SPS Harness MCP 소스 도구 자동 감사 설정(harness/mcp/source_audit.py가 사용).
