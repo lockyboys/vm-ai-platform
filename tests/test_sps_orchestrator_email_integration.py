@@ -141,6 +141,9 @@ def test_orchestrator_registers_all_email_and_document_tools(modules):
     assert set(bound_tools) == {
         "run_crawler_tool",
         "search_public_documents",
+        "list_available_document_sources",
+        "collect_disclosure_documents",
+        "sync_documents_to_rag",
         "run_email_rag_tool",
         "collect_and_process_mailboxes",
     }
