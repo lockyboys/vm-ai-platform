@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -28,6 +29,20 @@ async def run_sps_orchestrator(query: str, dry_run: bool = True) -> dict:
     commit receive only the explicit confirmation fields supplied at this MCP
     boundary. Git staging runs inside the backend graph. Other queries keep
     using the existing Gemini graph.
+
+    JSON query schema for mode=change_set:
+      - mode (required): "change_set"
+      - change_set_id (required): safe identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$
+      - patch_text or writes (at least one required):
+          * patch_text: unified diff string
+          * writes: list of {path, content, overwrite=false, create_parent=true}
+            (non-empty writes with dry_run=false requires source_write_confirmed=true)
+      - test_paths (required): non-empty list of paths under "harness/tests/"
+      - stage_groups (required): object with "source" (non-empty list) and optional
+        "tests", "docs", "operations" lists
+      - activation (required): {required: bool, target: str, method: str, verification: str}
+        (target and method must be non-empty when required=true)
+      - commit (optional): {requested: bool, confirmed: bool, message: str}
     """
     if not isinstance(query, str):
         raise ValueError("query must be text")
@@ -123,8 +138,12 @@ async def run_sps_orchestrator(query: str, dry_run: bool = True) -> dict:
     except asyncio.TimeoutError:
         await _stop_review(process, unit)
         return {**plan, "executed": True, "success": False, "timed_out": True}
-    except asyncio.CancelledError:
-        await _stop_review(process, unit)
+    except BaseException:
+        # Preserve the original communication error or cancellation if cleanup fails.
+        try:
+            await _stop_review(process, unit)
+        except BaseException:
+            print("Failed to stop orchestrator worker", file=sys.stderr)
         raise
     elapsed = monotonic() - started
     timed_out = process.returncode != 0 and elapsed >= timeout
@@ -166,8 +185,22 @@ async def _run_query_inline(query: str) -> dict:
 
 
 async def _worker() -> None:
-    request = json.loads(sys.stdin.read())
-    print(json.dumps(await _run_query_inline(request["query"]), ensure_ascii=False))
+    # Allow the JSON-escaped representation of a 20000-character query.
+    try:
+        raw = sys.stdin.read(262145)
+        if len(raw) > 262144:
+            raise ValueError("worker input is too large")
+        request = json.loads(raw)
+        if not isinstance(request, dict):
+            raise ValueError("worker request must be an object")
+        query = request.get("query")
+        if not isinstance(query, str) or not query.strip() or len(query) > 20000:
+            raise ValueError("worker query must be non-empty text of at most 20000 characters")
+        print(json.dumps(await _run_query_inline(request["query"]), ensure_ascii=False))
+    except Exception:
+        # Exception text and tracebacks can contain the request or secrets.
+        print("Orchestrator worker failed", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 # ---------------------------------------------------------------------------
@@ -272,33 +305,84 @@ async def _orchestrator_job_status(job_id) -> dict:
     return state
 
 
+class _OrchestratorJobDeadlineExpired(Exception):
+    """Distinguish the job deadline from an internal TimeoutError."""
+
+
+async def _run_query_with_job_deadline(query: str, limit: int):
+    task = asyncio.create_task(_run_query_inline(query))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=limit)
+        if task in done:
+            return task.result()
+        task.cancel()
+        raise _OrchestratorJobDeadlineExpired()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        raise
+
+
 def _run_orchestrator_job(job_id: str) -> None:
     """독립 systemd 유닛 안에서 job 하나를 실행하고 마스킹된 결과를 저장한다."""
     request_path, result_path = _orchestrator_job_files(job_id)
-    request = json.loads(request_path.read_text(encoding="utf-8"))
-    query = request.pop("query")
     started = monotonic()
-    limit = int(request["timeout_seconds"]) - int(project_config.SPS_WORKER_RESULT_GRACE_SECONDS)
-    result = {**request, "dry_run": False, "executed": True}
+    result = {"job_id": job_id, "dry_run": False, "executed": True}
     text, timed_out, error = "", False, ""
-    try:
-        value = asyncio.run(asyncio.wait_for(_run_query_inline(query), timeout=limit))
-        text = json.dumps(value, ensure_ascii=False, default=str)
-    except asyncio.TimeoutError:
-        timed_out = True
-    except Exception as exc:  # 실패도 결과 파일로 남겨 조회에서 확인할 수 있게 한다.
-        error = f"{type(exc).__name__}: {exc}"
-    text, error = _mask_secrets(text), _mask_secrets(error)
     report = request_path.parent / "report.txt"
-    report.write_text(text + ("\n" + error if error else ""), encoding="utf-8")
-    report.chmod(0o600)
+
+    try:
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        if not isinstance(request, dict):
+            raise ValueError("job request must be an object")
+        query = request.pop("query")
+        if not isinstance(query, str) or not query.strip() or len(query) > 20000:
+            raise ValueError("job query must be non-empty text of at most 20000 characters")
+        limit = int(request["timeout_seconds"]) - int(project_config.SPS_WORKER_RESULT_GRACE_SECONDS)
+        if limit <= 0:
+            raise ValueError("job execution timeout must be positive")
+        result = {**request, "dry_run": False, "executed": True}
+        value = asyncio.run(_run_query_with_job_deadline(query, limit))
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except _OrchestratorJobDeadlineExpired:
+        timed_out = True
+    except Exception as exc:
+        try:
+            error = f"{type(exc).__name__}: {exc}"
+        except Exception:
+            error = "Orchestrator job failed"
+
+    try:
+        text, error = _mask_secrets(text), _mask_secrets(error)
+    except Exception:
+        # Never publish unmasked output if masking fails.
+        text, error = "", "Failed to mask orchestrator job output"
+
+    try:
+        # Set restrictive permissions before writing, including for an existing file.
+        fd = os.open(report, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                fd = -1
+                stream.write(text + ("\n" + error if error else ""))
+        finally:
+            if fd != -1:
+                os.close(fd)
+    except Exception:
+        error = "Failed to write orchestrator job report"
+
     success = not timed_out and not error and bool(text.strip())
     result.update(state="timed_out" if timed_out else ("completed" if success else "failed"),
                   success=success, timed_out=timed_out, error=error or None,
                   elapsed_seconds=round(monotonic() - started, 3),
                   report_path=str(report.relative_to(PROJECT_ROOT)),
                   output=text[:_JOB_OUTPUT_LIMIT], output_truncated=len(text) > _JOB_OUTPUT_LIMIT)
-    _write_json(result_path, result)
+    try:
+        _write_json(result_path, result)
+    except Exception:
+        print("Failed to write orchestrator job result", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
