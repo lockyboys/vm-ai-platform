@@ -6,6 +6,7 @@
 # =============================================================================
 # 20260902 | Codex | Harness 표준 파일 헤더와 OAuth 보안 역할을 보강했음
 # 20260913 | Codex | 허용 사용자에 한해 검증된 CommonAuth access 토큰을 지원함
+# 20261206 | LuckyBoys | 허용 사용자 로그인 시 default_grants_admin=True이면 mcp:admin scope를 자동 포함하도록 개선함
 # =============================================================================
 # 이 파일은 무엇을 하나요?
 # - Google 로그인 결과를 확인하고, 사용할 수 있는 사람인지 검사합니다.
@@ -50,6 +51,32 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 GoogleClaimsVerifier = Callable[[str, str], Awaitable[dict[str, Any]]]
 
 LOGGER = logging.getLogger(__name__)
+
+
+# 분리 MCP 서버의 프로파일 이름. server_factory.SPLIT_PROFILES 와 같은 값이어야 하며,
+# 순환 import 를 피하려고 여기에 따로 둔다(harness/tests/test_oauth_profile_resources.py 가 대조).
+MCP_PROFILE_PATHS: tuple[str, ...] = ("dev", "db", "ops")
+
+
+def allowed_oauth_resources(resource_url: str) -> tuple[str, ...]:
+    """인가 요청(`resource` 파라미터)에서 받아들일 MCP 리소스 URL 목록을 돌려준다.
+
+    MCP 클라이언트는 RFC 8707 Resource Indicators 에 따라 "어느 엔드포인트에 쓸
+    토큰인지"를 `resource` 로 알린다. 서버를 프로파일별로 나눈 뒤 커넥터는
+    `https://<host>/mcp/dev` 처럼 프로파일 경로를 보내므로, 루트(`/mcp`)만 허용하면
+    프로파일 커넥터의 인가가 invalid_request 로 거부된다(2026-12-12 장애 원인).
+
+    허용 범위는 루트와 dev·db·ops 세 프로파일로 **한정**한다. 접두사 일치 같은
+    느슨한 검사를 쓰면 `/mcp/dev/extra` 처럼 의도하지 않은 리소스까지 열린다.
+
+    Args:
+        resource_url: 설정된 루트 MCP 리소스 URL. 끝 슬래시는 있어도 된다.
+
+    Returns:
+        허용 리소스 URL 튜플. (루트, 루트/dev, 루트/db, 루트/ops)
+    """
+    base = resource_url.rstrip("/")
+    return (base, *(f"{base}/{profile}" for profile in MCP_PROFILE_PATHS))
 
 
 @dataclass(frozen=True)
@@ -367,7 +394,10 @@ class HarnessOAuthProvider(
         client_id = str(client.client_id or "").strip()
         if not client_id:
             raise AuthorizeError("unauthorized_client", "OAuth client_id is required.")
-        if params.resource and params.resource.rstrip("/") != self.settings.resource_url:
+        # 루트(/mcp)와 프로파일(/mcp/dev·/mcp/db·/mcp/ops) 리소스를 모두 받아들인다.
+        if params.resource and params.resource.rstrip("/") not in allowed_oauth_resources(
+            self.settings.resource_url
+        ):
             raise AuthorizeError(
                 "invalid_request",
                 "OAuth resource does not match the SPS Harness MCP resource.",
@@ -426,8 +456,15 @@ class HarnessOAuthProvider(
         params = pending.params
         authorization_code = AuthorizationCode(
             code=authorization_code_value,
-            # scope를 따로 요청하지 않은 로그인에는 기본 발급 scope(관리자 scope 포함 가능)를 준다.
-            scopes=list(params.scopes or self.settings.default_scopes),
+            # 허용된 이메일 로그인 시 클라이언트가 mcp:tools만 요청하더라도
+            # default_grants_admin=True 설정이 켜져 있으면 관리자 전용 도구(crawler_probe 등)를
+            # 호출할 수 있도록 admin_scope(mcp:admin)를 중복 없이 자동 병합해 발급한다.
+            scopes=list(dict.fromkeys([
+                # 클라이언트가 요청한 scope 목록을 우선 유지하고, 비어 있으면 기본 scope 목록을 사용
+                *(params.scopes or self.settings.default_scopes),
+                # 관리자 기본 부여 옵션이 활성화된 경우 admin_scope(기본값: mcp:admin) 추가
+                *((self.settings.admin_scope,) if self.settings.default_grants_admin else ()),
+            ])),
             expires_at=time.time() + self.settings.authorization_code_expire_seconds,
             client_id=pending.client_id,
             code_challenge=params.code_challenge,
