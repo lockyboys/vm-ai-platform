@@ -137,7 +137,11 @@ token.json
 *_BACKUP_*
 *_BACKUP2*
 .env_BACKUP_*
-haness/backups/
+harness/backups/
+
+# harness 런타임 산출물(메모리·백업) — 디스크에만 보존, Git 제외
+harness/memory/
+crawler/insurer_terms/output/
 
 # ============================================
 # 실행 산출물 / 캐시 / 바이너리 / 임시 다운로드
