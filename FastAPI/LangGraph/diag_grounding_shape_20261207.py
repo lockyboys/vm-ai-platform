@@ -37,7 +37,7 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(ROOT / '.env', override=False)
 
 from config import SPS_MCP_WORKER_SECRETS_FILE  # noqa: E402
-from stack_agent.global_stock_agent import gemini_key  # noqa: E402
+from stock_agent.global_stock_agent import gemini_key  # noqa: E402
 
 KST = ZoneInfo('Asia/Seoul')
 

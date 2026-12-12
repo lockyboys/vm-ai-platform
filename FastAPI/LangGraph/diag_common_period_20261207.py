@@ -1,7 +1,7 @@
 """common_period() 실패 원인 진단 (2026-12-07, 1회성 조회 전용 도구).
 
 왜 만들었나
-- stack_agent/global_stock_agent.py 의 common_period() 가 2회 검색 후
+- stock_agent/global_stock_agent.py(2026-12-09 stack_agent 에서 폴더명 변경) 의 common_period() 가 2회 검색 후
   "공통 보고기간 미확인" 으로 채점을 보류했다(2026-12-07 19:25 실행).
 - 그 함수는 실패 사유를 남기지 않고 `continue` 로 넘어가므로, 세 가지 검증 중
   무엇이 실패했는지 로그만 봐서는 알 수 없다. 그 공백을 메우려고 같은 호출을
@@ -37,7 +37,7 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(ROOT / '.env', override=False)
 
 from config import SPS_MCP_WORKER_SECRETS_FILE  # noqa: E402
-from stack_agent.global_stock_agent import gemini_key, research  # noqa: E402
+from stock_agent.global_stock_agent import gemini_key, research  # noqa: E402
 
 KST = ZoneInfo('Asia/Seoul')
 

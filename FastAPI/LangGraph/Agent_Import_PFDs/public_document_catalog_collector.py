@@ -772,6 +772,24 @@ def _clean_start_urls(urls: Any) -> list[dict]:
     return cleaned
 
 
+def is_excluded_onboard_host(host: str) -> bool:
+    """호스트가 '공식 사이트가 아닌 제3자 글' 호스트인지 판정한다 (2026-11-15 LuckyBoys "A+B").
+
+    기준: config.SPS_WEB_SEARCH['onboard_excluded_hosts'] 의 각 항목과 '도메인 끝 일치'
+          (항목과 같거나 '.항목'으로 끝남). 부분 문자열 일치는 쓰지 않는다
+          (예: notblog.naver.com 은 blog.naver.com 이 아니다, naver.com.evil.example 도 아니다).
+    잘못된 입력: 문자열이 아니거나 빈 값이면 ValueError (조용히 '공식'으로 통과시키지 않음).
+    """
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("host must be non-empty text")
+    name = host.strip().lower().rstrip(".")
+    for item in config.SPS_WEB_SEARCH.get("onboard_excluded_hosts", []):
+        suffix = str(item).strip().lower().rstrip(".")
+        if suffix and (name == suffix or name.endswith("." + suffix)):
+            return True
+    return False
+
+
 def search_start_urls(request: dict, search_fn: Callable[..., Any] = None) -> dict:
     """회사 이름 + 문서 키워드로 웹을 검색해 공시실 시작 URL 후보를 고른다(공통 web_search = Tavily).
 
@@ -791,9 +809,25 @@ def search_start_urls(request: dict, search_fn: Callable[..., Any] = None) -> di
         return {"result": "WEB_SEARCH_UNAVAILABLE", "query": query, "error": str(error), "searched_kst": now()}
     if not results:
         return {"result": "WEB_SEARCH_NO_RESULT", "query": query, "searched_kst": now()}
-    host = urllib.parse.urlsplit(results[0]["url"]).hostname
+    # 2026-11-15 LuckyBoys "A+B": 예전에는 첫 결과의 호스트를 그대로 공식 사이트로 봐서, 블로그가 1위면
+    # 블로그를 탐색했다(메리츠 실패 원인). 제3자 글 호스트는 건너뛰고 남은 첫 결과의 호스트를 쓴다.
+    skipped_hosts: list[str] = []
+    host = None
+    for item in results:
+        candidate = urllib.parse.urlsplit(item["url"]).hostname
+        if is_excluded_onboard_host(candidate):
+            if candidate not in skipped_hosts:
+                skipped_hosts.append(candidate)        # 왜 건너뛰었는지 증빙(onboard_search.json)에 남긴다
+            continue
+        host = candidate
+        break
+    if host is None:
+        # 공식 사이트 후보가 하나도 없으면 블로그로 추측 탐색하지 않고 실패와 근거를 남긴다.
+        return {"result": "WEB_SEARCH_NO_OFFICIAL_HOST", "query": query, "searched_kst": now(),
+                "skipped_hosts": skipped_hosts, "results": results}
     same_host = [r for r in results if urllib.parse.urlsplit(r["url"]).hostname == host][:MAX_ONBOARD_START_URLS]
     return {"result": "FOUND", "query": query, "host": host, "searched_kst": now(),
+            "skipped_hosts": skipped_hosts,
             "start_urls": [{"url": r["url"], "vars": {}} for r in same_host], "results": results}
 
 
