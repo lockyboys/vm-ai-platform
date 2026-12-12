@@ -43,6 +43,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+from harness.mcp.server_factory import SPLIT_PROFILES, create_profile_server
 from harness.mcp.oauth_provider import (
     HarnessOAuthProvider,
     HarnessOAuthSettings,
@@ -82,12 +83,13 @@ from harness.mcp.tools.backup_tools import (
     mongodb_backup_collection,
     mongodb_backup_delete,
     mongodb_backup_verify,
-    mongodb_delete_backup,
 )
 from harness.mcp.tools.verified_sql_tools import (
     verified_sql_register,
     verified_sql_execute,
 )
+# 20261206 | Claude | Ulixee Hero 패시브 프로브 도구 (일반 공개 URL, 결과는 파일로만 저장)
+from harness.mcp.tools.crawler_probe_tools import crawler_probe
 from harness.mcp.tools.execution_link_document_tools import mongodb_repair_execution_link_ids
 from harness.mcp.tools.mongodb_delete_tool import mongodb_delete_document
 from harness.mcp.tools.model_history_audit_ddl_tool import mariadb_ddl_execute
@@ -107,9 +109,7 @@ from harness.mcp.tools.git_tools import (
     git_status,
 )
 from harness.mcp.tools.git_mutation_tools import (
-    git_add,
     git_commit,
-    git_stage_delete,
     git_stage_manage,
 )
 from harness.mcp.tools.operational_tools import (
@@ -428,7 +428,7 @@ def read_harness_memory(relative_path: str) -> str:
 #         )
 #         return Response(content=resp.content, status_code=resp.status_code, headers=dict(resp.headers))
 
-# 파괴적 도구(scope_guard.ADMIN_TOOL_NAMES, 7개)는 등록 전에 관리자 scope 가드로 감싼다.
+# 파괴적 도구(scope_guard.ADMIN_TOOL_NAMES, 5개 — 중복 도구 3종 완전 제거 반영)는 등록 전에 관리자 scope 가드로 감싼다.
 # 모드는 SPS_MCP_ADMIN_SCOPE_MODE=off|audit|enforce 이고 기본값 off라 지금 동작은 그대로다.
 # (모드 변경은 환경변수 수정 후 서비스 재시작으로 반영된다. 이름이 없으면 기동 시 바로 실패해
 #  가드 누락을 숨기지 않는다 — tests/test_admin_scope_guard.py가 목록과 등록부를 대조한다.)
@@ -479,6 +479,7 @@ mcp.tool()(repository_logical_relations)
 mcp.tool()(verified_sql)
 mcp.tool()(verified_sql_register)
 mcp.tool()(verified_sql_execute)
+mcp.tool()(crawler_probe)
 mcp.tool()(mariadb_ddl_execute)
 mcp.tool()(identifier_generate)
 mcp.tool()(object_lifecycle_reconcile)
@@ -498,15 +499,12 @@ mcp.tool()(database_backup_verify)
 mcp.tool()(mongodb_backup_collection)
 mcp.tool()(mongodb_backup_verify)
 mcp.tool()(mongodb_backup_delete)
-mcp.tool()(mongodb_delete_backup)
 
 mcp.tool()(git_status)
 mcp.tool()(git_diff)
 # Expose bounded, read-only Git history and line attribution queries.
 mcp.tool()(git_log)
 mcp.tool()(git_blame)
-mcp.tool()(git_add)
-mcp.tool()(git_stage_delete)
 # 스테이징 조회·추가·삭제반영·해제·전체해제·선택유지 통합 도구(index만 변경, 작업 파일 불변).
 mcp.tool()(git_stage_manage)
 mcp.tool()(git_commit)
@@ -518,9 +516,66 @@ mcp.tool()(operational_service_diagnostics)
 class _CombinedMcpHttpApp:
     """Serve Streamable HTTP and the legacy SSE session transport together."""
 
-    def __init__(self, server: FastMCP) -> None:
+    def __init__(
+        self,
+        server: FastMCP,
+        *,
+        profile_servers: dict[str, FastMCP] | None = None,
+    ) -> None:
         self._streamable_app = server.streamable_http_app()
         self._sse_app = server.sse_app()
+        self._profile_streamable_apps = {
+            name: prof_server.streamable_http_app()
+            for name, prof_server in (profile_servers or {}).items()
+        }
+
+    async def _run_combined_lifespan(self, scope, receive, send) -> None:
+        """루트 + 3개 프로파일 MCP 앱의 ASGI lifespan을 함께 기동·종료한다."""
+        import asyncio
+
+        apps = [self._streamable_app, *self._profile_streamable_apps.values()]
+        in_queues: list[asyncio.Queue] = []
+        started_events: list[asyncio.Event] = []
+        stopped_events: list[asyncio.Event] = []
+        tasks: list[asyncio.Task] = []
+
+        async def _drive_child(child_app, q_in, ev_started, ev_stopped):
+            async def child_receive():
+                return await q_in.get()
+
+            async def child_send(message):
+                msg_type = message.get("type")
+                if msg_type == "lifespan.startup.complete":
+                    ev_started.set()
+                elif msg_type == "lifespan.shutdown.complete":
+                    ev_stopped.set()
+
+            await child_app(scope, child_receive, child_send)
+
+        for child_app in apps:
+            q_in: asyncio.Queue = asyncio.Queue()
+            ev_started = asyncio.Event()
+            ev_stopped = asyncio.Event()
+            in_queues.append(q_in)
+            started_events.append(ev_started)
+            stopped_events.append(ev_stopped)
+            tasks.append(asyncio.create_task(_drive_child(child_app, q_in, ev_started, ev_stopped)))
+
+        while True:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "lifespan.startup":
+                for q_in in in_queues:
+                    await q_in.put({"type": "lifespan.startup"})
+                await asyncio.gather(*(ev.wait() for ev in started_events))
+                await send({"type": "lifespan.startup.complete"})
+            elif msg_type == "lifespan.shutdown":
+                for q_in in in_queues:
+                    await q_in.put({"type": "lifespan.shutdown"})
+                await asyncio.gather(*(ev.wait() for ev in stopped_events))
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await send({"type": "lifespan.shutdown.complete"})
+                return
 
     @staticmethod
     def _safe_log_text(value: object, limit: int = 160) -> str:
@@ -648,12 +703,91 @@ class _CombinedMcpHttpApp:
 
         await self._streamable_app(scope, diagnostic_receive, diagnostic_send)
 
+    # 이 서버(mcp 1.28.1, v1 계열)가 실제로 말할 수 있는 MCP 프로토콜 리비전 목록이다.
+    # 2026-07-28 은 SDK v2 부터 지원되므로 여기에 넣으면 안 된다. 넣으면 거짓 광고가 되어
+    # 클라이언트가 신 프로토콜로 말을 걸고 이어지는 요청이 전부 깨진다.
+    LEGACY_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+    async def _maybe_answer_server_discover(self, scope, receive, send):
+        """MCP 2026-07-28 의 `server/discover` 요청이면 직접 응답한다(임시 폴백).
+
+        2026-07-28 리비전은 initialize 핸드셰이크를 없애고 server/discover 를 필수로 만들었다.
+        v1 계열 SDK 는 그 메서드를 몰라 400 을 돌려주고, 그 때문에 커넥터 신규 등록이 실패한다.
+        여기서 그 요청만 가로채 "이 서버가 실제로 말할 수 있는 구 버전 목록"을 돌려주면,
+        클라이언트가 구 리비전으로 내려와 기존 경로로 정상 접속한다.
+
+        반환값은 (처리했는가, 하위 앱에 넘길 receive) 튜플이다. 처리하지 않은 경우에는
+        읽어 버린 본문을 그대로 다시 흘려보내는 receive 를 돌려준다. 이것이 없으면
+        하위 MCP 앱이 빈 본문을 받게 되어 **현재 살아 있는 모든 연결이 끊긴다.**
+        """
+        messages: list[dict] = []
+        body = bytearray()
+        while True:
+            message = await receive()
+            messages.append(message)
+            if message.get("type") != "http.request":
+                break  # http.disconnect 등은 더 읽지 않는다.
+            body.extend(message.get("body", b""))
+            if not message.get("more_body", False):
+                break
+
+        async def replay_receive():
+            """읽어 둔 메시지를 순서대로 돌려주고, 소진되면 원래 receive 로 넘어간다."""
+            if messages:
+                return messages.pop(0)
+            return await receive()
+
+        try:
+            payload = json.loads(bytes(body))
+        except (ValueError, UnicodeDecodeError):
+            return False, replay_receive  # JSON 이 아니면 건드리지 않는다.
+        if not isinstance(payload, dict) or payload.get("method") != "server/discover":
+            return False, replay_receive  # 다른 메서드는 원래대로 하위 앱이 처리한다.
+
+        # MCP 2026-07-28 DiscoverResult 규격에 맞춰 응답한다.
+        # supportedVersions 에 2026-07-28 이 없으므로 클라이언트는 구 리비전을 골라 재시도한다.
+        result = {
+            "resultType": "complete",
+            "supportedVersions": list(self.LEGACY_PROTOCOL_VERSIONS),
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+            "ttlMs": 60000,
+            "cacheScope": "session",
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": "sps-harness",
+                    "version": "1.0",
+                }
+            },
+        }
+        answer = json.dumps(
+            {"jsonrpc": "2.0", "id": payload.get("id"), "result": result},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(answer)).encode("latin1")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": answer})
+        LOGGER.info(
+            "server/discover 폴백 응답을 보냈습니다. path=%s supported=%s",
+            scope.get("path", ""),
+            ",".join(self.LEGACY_PROTOCOL_VERSIONS),
+        )
+        return True, None
+
     async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "lifespan":
+            await self._run_combined_lifespan(scope, receive, send)
+            return
         if scope["type"] == "http":
             path = scope.get("path", "")
             
             # [신규 추가] /agent/chat -> 8012번 LangGraph 에이전트로 전달
-            if path == "/agent/chat" or path.startswith("/agent/chat"):
+            if path.startswith(("/agent/chat", "/gmail")):
                 import httpx
                 body = bytearray()
                 while True:
@@ -663,22 +797,68 @@ class _CombinedMcpHttpApp:
                         break
                 req_headers = {k.decode("latin1"): v.decode("latin1") for k, v in scope.get("headers", []) if k.lower() not in (b"host", b"content-length")}
                 async with httpx.AsyncClient() as client:
-                    resp = await client.request(method=scope["method"], url=f"http://127.0.0.1:8012{path}", headers=req_headers, content=bytes(body), timeout=600.0)
+                    resp = await client.request(method=scope["method"], url=f"http://127.0.0.1:8012{path}" + (f"?{scope['query_string'].decode('latin1')}" if scope.get("query_string") else ""), headers=req_headers, content=bytes(body), timeout=600.0)
                     res_headers = [(k.encode("latin1"), v.encode("latin1")) for k, v in resp.headers.items() if k.lower() != "content-length"]
                     res_headers.append((b"content-length", str(len(resp.content)).encode("latin1")))
                     await send({"type": "http.response.start", "status": resp.status_code, "headers": res_headers})
                     await send({"type": "http.response.body", "body": resp.content})
                 return
 
+            # MCP 경로의 POST 만 검사한다. server/discover 면 여기서 직접 답하고,
+            # 아니면 읽어 둔 본문을 그대로 흘려보내는 receive 로 바꿔 하위 앱에 넘긴다.
+            if scope.get("method") == "POST" and (path == "/mcp" or path.startswith("/mcp/")):
+                handled, replay_receive = await self._maybe_answer_server_discover(
+                    scope, receive, send
+                )
+                if handled:
+                    return
+                receive = replay_receive
+
             if path == "/sse" or path == "/messages" or path.startswith("/messages/"):
                 await self._sse_app(scope, receive, send)
                 return
+            for profile_name, profile_app in self._profile_streamable_apps.items():
+                if (
+                    path == f"/mcp/{profile_name}"
+                    or path.startswith(f"/mcp/{profile_name}/")
+                    or path == f"/.well-known/oauth-protected-resource/mcp/{profile_name}"
+                ):
+                    await profile_app(scope, receive, send)
+                    return
             if path == "/mcp":
                 await self._call_mcp_with_diagnostics(scope, receive, send)
                 return
         await self._streamable_app(scope, receive, send)
 
-app = _CombinedMcpHttpApp(mcp)
+_TRANSPORT_SECURITY = _transport_security_settings(OAUTH_SETTINGS)
+dev_mcp = create_profile_server(
+    "dev",
+    instructions=mcp.instructions or "",
+    oauth_settings=OAUTH_SETTINGS,
+    oauth_provider=OAUTH_PROVIDER,
+    transport_security=_TRANSPORT_SECURITY,
+)
+db_mcp = create_profile_server(
+    "db",
+    instructions=mcp.instructions or "",
+    oauth_settings=OAUTH_SETTINGS,
+    oauth_provider=OAUTH_PROVIDER,
+    transport_security=_TRANSPORT_SECURITY,
+)
+ops_mcp = create_profile_server(
+    "ops",
+    instructions=mcp.instructions or "",
+    oauth_settings=OAUTH_SETTINGS,
+    oauth_provider=OAUTH_PROVIDER,
+    transport_security=_TRANSPORT_SECURITY,
+)
+PROFILE_SERVERS: dict[str, FastMCP] = {
+    "dev": dev_mcp,
+    "db": db_mcp,
+    "ops": ops_mcp,
+}
+
+app = _CombinedMcpHttpApp(mcp, profile_servers=PROFILE_SERVERS)
 
 if __name__ == "__main__":
     import uvicorn
