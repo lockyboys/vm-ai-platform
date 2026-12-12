@@ -71,6 +71,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/sse"
         path_translation: CONSTANT_ADDRESS
         deadline: 600.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -88,6 +89,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/messages"
         path_translation: CONSTANT_ADDRESS
         deadline: 600.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -113,6 +115,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/authorize"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -125,6 +128,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/token"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -137,6 +141,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/register"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       parameters:
         - in: "body"
           name: "body"
@@ -155,6 +160,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/revoke"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -167,6 +173,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/oauth/google/callback"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -182,6 +189,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/openid-configuration"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -194,6 +202,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/openid-configuration/mcp"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -206,6 +215,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-authorization-server"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -218,6 +228,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-protected-resource"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -230,6 +241,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-protected-resource/mcp"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -245,6 +257,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/gmail/read"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -267,6 +280,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/gmail/send"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -307,76 +321,369 @@ paths:
         200:
           description: "성공"
 #  EOF
-
-# 2단계: 신규 Config 생성 (sps-mcp-cfg-v14)
-# gcloud api-gateway api-configs create sps-mcp-cfg-v21 \
+# # ==============================================================================
+# # 2단계: 현재 최신 openapi-spec.yaml(전 구간 disable_auth: true)로 v23 신규 생성
+# # ==============================================================================
+# gcloud api-gateway api-configs create sps-mcp-cfg-v23 \
 #     --api=sps-mcp-api \
 #     --openapi-spec=./openapi-spec.yaml \
-#     --display-name="SPS MCP Master Config v21 Full" \
+#     --display-name="SPS MCP Master Config v23 Full" \
 #     --project=gen-lang-client-0968716109
 
-# # 3단계: 게이트웨이 즉시 배포 (Update)
+# # ==============================================================================
+# # 3단계: 게이트웨이를 v23으로 즉시 업데이트
+# # ==============================================================================
 # gcloud api-gateway gateways update sps-mcp-gateway \
 #     --location=asia-northeast1 \
 #     --api=sps-mcp-api \
-#     --api-config=sps-mcp-cfg-v21 \
+#     --api-config=sps-mcp-cfg-v23 \
 #     --project=gen-lang-client-0968716109
 
-
-# 적용 결과: state와 apiConfig 확인
+# # ==============================================================================
+# # 4단계: 적용 결과: state와 apiConfig 확인
+# # ==============================================================================
 # gcloud api-gateway gateways describe sps-mcp-gateway \
 #   --location=asia-northeast1 \
 #   --project=gen-lang-client-0968716109 \
 #   --format="yaml(state,apiConfig)"
 
-# cat << 'EOF' > run_full_test.sh
-# #!/bin/bash
+# # ==============================================================================
+# # 5단계: v23 반영 후 게이트웨이 경유 /gmail/read 200 OK 실측!
+# # ==============================================================================
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
 
-# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
-# CLIENT_ID="00914338-4226-46c0-80dc-5ac1b00f13d5"
-# CLIENT_SECRET="36ad13904852b83c31fa470edde628da861c014fd77ba3e792238c03a0b37807"
+# curl -s -i "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/gmail/read?max_results=3" \
+#     -H "Authorization: Bearer ${TOKEN}"
 
-# echo "=========================================================="
-# echo "      🚀 SPS MCP Master Gateway 전수 테스트               "
-# echo "=========================================================="
 
-# # 1. ChatGPT 연동 핵심 Discovery 검사
-# echo -n "1. OAuth Authorization Server Discovery: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/.well-known/oauth-authorization-server"
 
-# echo -n "2. OpenID Configuration Discovery: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/.well-known/openid-configuration"
 
-# echo -n "3. OAuth Protected Resource Metadata: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/.well-known/oauth-protected-resource/mcp"
+##################################################################################
+# # ==============================================================================
+# # 1단계: 메모리에 남아있던 옛날 sps-chat 함수 및 만료된 SPS_TOKEN 완전 삭제
+# # ==============================================================================
+# unset -f sps-chat 2>/dev/null || true
+# unset SPS_TOKEN 2>/dev/null || true
+# sed -i '/export SPS_TOKEN=/d' ~/.bashrc 2>/dev/null || true
+# sed -i '/sps-chat()/,/^}/d' ~/.bashrc 2>/dev/null || true
 
-# # 2. OAuth 인증 흐름 검사
-# echo -n "4. Authorize Endpoint (리디렉션 확인): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/authorize?response_type=code&client_id=$CLIENT_ID"
-
-# echo -n "5. Token Endpoint (파라미터 검증 확인): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/token" -H "Content-Type: application/x-www-form-urlencoded" -d "grant_type=authorization_code"
-
-# # 3. MCP Core 통신 검사
-# echo -n "6. MCP Status (GET): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/mcp"
-
-# echo -n "7. MCP RPC (POST, 인증 미들웨어 도달 확인): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/mcp" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-
-# # 4. 부가 서비스 라우팅 검사
-# echo -n "8. Gmail Read 라우팅: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/gmail/read"
-
-# echo -n "9. Gmail Send 라우팅: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/gmail/send" -H "Content-Type: application/json" -d '{"to":"test@test.com"}'
-
-# echo -n "10. Agent Chat 라우팅: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/agent/chat" -H "Content-Type: application/json" -d '{"message":"hi"}'
-
-# echo "=========================================================="
-# echo "테스트 완료!"
+# # ==============================================================================
+# # 2단계: run_full_test.sh 11번과 100% 동일한 로직의 최신 sps-chat 함수 등록
+# # ==============================================================================
+# cat << 'EOF' >> ~/.bashrc
+# sps-chat() {
+#     if [ -z "$*" ]; then
+#         echo "사용법: sps-chat \"질문 내용\""
+#         return 1
+#     fi
+#     local token
+#     token=$(
+#         set -a && source /etc/sps-harness/secrets.env && set +a
+#         /data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))"
+#     )
+#     curl -s -X POST "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/agent/chat" \
+#         -H "Content-Type: application/json" \
+#         -H "Authorization: Bearer ${token}" \
+#         -d "{\"user_input\": \"$*\"}"
+#     echo ""
+# }
 # EOF
 
-# chmod +x run_full_test.sh
+# source ~/.bashrc
+
+# # ==============================================================================
+# # 3단계: 즉시 호출하여 200 OK 회신 확인!
+# # ==============================================================================
+# sps-chat "안녕! 오늘 날씨나 메일 업무 중에 도와줄 수 있는 게 뭐가 있어?"
+
+
+
+# # ==============================================================================
+# # 1단계: 게이트웨이 전수 테스트 재실행 (1번 200 복귀 및 1~11번 올그린 확인)
+# # ==============================================================================
 # ./run_full_test.sh
+
+# # ==============================================================================
+# # 2단계: 정식 토큰으로 게이트웨이 경유 Gmail 메일 조회(200 OK) 실측!
+# # ==============================================================================
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# curl -s -i "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/gmail/read?max_results=3" \
+#     -H "Authorization: Bearer ${TOKEN}"
+
+
+# # ==============================================================================
+# # [최종 검증 1] 게이트웨이 경유 /gmail/read 실제 메일 3건 조회!
+# # ==============================================================================
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# curl -s -i "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/gmail/read?max_results=3" \
+#     -H "Authorization: Bearer ${TOKEN}"
+
+# # ==============================================================================
+# # [최종 검증 2] 에이전트 대화로 최근 메일 요약 시켜보기!
+# # ==============================================================================
+# curl -s -X POST "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/agent/chat" \
+#     -H "Content-Type: application/json" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"user_input": "최근 수신된 Gmail 3건을 조회해서 핵심만 요약해 줘"}'
+# echo ""
+
+
+# 방법 1: AI 에이전트에게 말로 시켜서 메일 보내기 (가장 간편)
+# Bash
+# # ==============================================================================
+# # [방법 1] /agent/chat(또는 sps-chat)으로 자연어 메일 작성 및 발송 지시
+# # 목적: 에이전트의 send_gmail 도구를 통해 수신자/제목/본문을 자동 작성하여 발송
+# # ==============================================================================
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# curl -s -X POST "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/agent/chat" \
+#     -H "Content-Type: application/json" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"user_input": "jeajea.park@gmail.com 으로 제목은 [SPS 테스트 메일], 본문은 API Gateway 연동 테스트 성공입니다 라고 메일 보내줘"}'
+# echo ""
+# 방법 2: /gmail/send REST API로 직접 보내기 (자동화/스크립트용)
+# 먼저 sps_gemini_agent.py에 정의된 /gmail/send의 정확한 입력 필드명(to, subject, body 등)을 확인한 뒤 호출합니다:
+
+# Bash
+# # 1. /gmail/send가 요구하는 정확한 JSON 필드명 확인 (미확인 스키마 1초 조회)
+# grep -n -A 15 "def send" /data/vm_project/FastAPI/LangGraph/gemini/sps_gemini_agent.py
+
+# 2. # ==============================================================================
+# [방법 2 수정본] /gmail/send 정확한 스키마(recipient, subject, content)로 직접 발송
+# 목적: 422 오류 없이 게이트웨이를 통해 즉시 Gmail 발송
+# ==============================================================================
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# curl -s -i -X POST "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/gmail/send" \
+#     -H "Content-Type: application/json" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{
+#         "recipient": "jeajea.park@gmail.com",
+#         "subject": "SPS Gateway 직접 발송 테스트",
+#         "content": "안녕하세요. API Gateway /gmail/send 엔드포인트 테스트 메일입니다."
+#     }'
+
+# # ==============================================================================
+# # [1번 테스트] POST /gmail/send 직접 발송 200 OK 확인
+# # 목적: 수정된 스키마(recipient, subject, content)로 게이트웨이 경유 메일 발송 검증
+# # ==============================================================================
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# curl -s -i -X POST "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/gmail/send" \
+#     -H "Content-Type: application/json" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"recipient":"jeajea.park@gmail.com","subject":"SPS /gmail/send 직접 발송 확인","content":"게이트웨이 /gmail/send 200 OK 테스트 메일입니다."}'
+
+# # 1. /gmail/send 정확한 스키마(recipient, subject, content)로 직접 200 OK 확인
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# curl -s -i -X POST "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/gmail/send" \
+#     -H "Content-Type: application/json" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"recipient":"jeajea.park@gmail.com","subject":"SPS 직접 발송 최종 확인","content":"recipient/content 스키마 테스트입니다."}'
+
+# # ==============================================================================
+# # 1단계: 등록된 client_id의 실제 redirect_uris 확인 및 정확한 /authorize 호출
+# # 목적: 불일치 없는 실제 등록값으로 HTTP 302 리디렉션(Location 헤더) 확인
+# # ==============================================================================
+# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
+# CLIENT_ID="00914338-4226-46c0-80dc-5ac1b00f13d5"
+
+# # 등록된 첫 번째 redirect_uri 안전하게 추출
+# REG_URI=$(/data/vm_project/venv/bin/python -c "
+# import json
+# data = json.load(open('/data/sps-harness-runtime/sps_oauth_clients.json'))
+# # 딕셔너리 또는 리스트 구조 대응
+# clients = data.values() if isinstance(data, dict) else data
+# for c in clients:
+#     if isinstance(c, dict) and c.get('client_id') == '${CLIENT_ID}':
+#         uris = c.get('redirect_uris', [])
+#         print(uris[0] if uris else '')
+#         break
+# ")
+# echo "등록된 redirect_uri: ${REG_URI}"
+
+# # 등록된 redirect_uri로 /authorize 호출 (HTTP 302 Location 확인)
+# curl -s -i -G "$GW/authorize" \
+#     --data-urlencode "response_type=code" \
+#     --data-urlencode "client_id=${CLIENT_ID}" \
+#     --data-urlencode "redirect_uri=${REG_URI}" \
+#     --data-urlencode "scope=mcp:tools"
+
+# 1. OAuth Authorization Server Discovery (HTTP 200)
+# # 목적: ChatGPT/외부 MCP 클라이언트가 OAuth 서버 주소를 자동 탐색할 때 호출
+# curl -s "$GW/.well-known/oauth-authorization-server" | python3 -m json.tool
+
+# 2. OpenID Configuration Discovery (HTTP 200)
+# # 목적: OpenID 표준 메타데이터(issuer, authorization_endpoint 등) 조회
+# curl -s "$GW/.well-known/openid-configuration" | python3 -m json.tool
+
+# 3. OAuth Protected Resource Metadata (HTTP 200)
+# # 목적: MCP 엔드포인트가 요구하는 인증 서버 및 스코프(mcp:tools) 정보 조회
+# curl -s "$GW/.well-known/oauth-protected-resource/mcp" | python3 -m json.tool
+
+# # ==============================================================================
+# # [4번 완성 예제] PKCE(code_challenge) 포함 /authorize 정상 리디렉션 확인
+# # 목적: 에러 없이 실제 Google OAuth 로그인 URL(accounts.google.com)로 302 이동 확인
+# # ==============================================================================
+# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
+# CLIENT_ID="00914338-4226-46c0-80dc-5ac1b00f13d5"
+# REG_URI="http://127.0.0.1:8765/callback"
+
+# # PKCE용 임시 code_verifier 및 S256 code_challenge 자동 생성
+# CHALLENGE=$(/data/vm_project/venv/bin/python -c "
+# import base64, hashlib, secrets
+# verifier = secrets.token_urlsafe(32)
+# digest = hashlib.sha256(verifier.encode('ascii')).digest()
+# print(base64.urlsafe_b64encode(digest).rstrip(b'=').decode('ascii'))
+# ")
+
+# curl -s -i -G "$GW/authorize" \
+#     --data-urlencode "response_type=code" \
+#     --data-urlencode "client_id=${CLIENT_ID}" \
+#     --data-urlencode "redirect_uri=${REG_URI}" \
+#     --data-urlencode "scope=mcp:tools" \
+#     --data-urlencode "code_challenge=${CHALLENGE}" \
+#     --data-urlencode "code_challenge_method=S256"
+
+# # ==============================================================================
+# # 5단계: sps_oauth_clients.json에서 00914338-... 클라이언트의 실제 등록 정보 확인
+# # 목적: 5번(/token)에 넣어야 할 올바른 redirect_uri와 client_secret 일치 여부 점검
+# # ==============================================================================
+# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
+# CLIENT_ID="00914338-4226-46c0-80dc-5ac1b00f13d5"
+
+# /data/vm_project/venv/bin/python -c "
+# import json
+# data = json.load(open('/data/sps-harness-runtime/sps_oauth_clients.json'))
+# clients = data.values() if isinstance(data, dict) else data
+# for c in clients:
+#     if isinstance(c, dict) and c.get('client_id') == '${CLIENT_ID}':
+#         print('등록된 client_id:', c.get('client_id'))
+#         print('등록된 redirect_uris:', c.get('redirect_uris'))
+#         print('client_secret 앞 8자리:', str(c.get('client_secret', ''))[:8] + '...')
+# "
+
+# # ==============================================================================
+# # [2번 테스트] GET /mcp SSE 스트림 연결 200 OK 확인
+# # 목적: initialize로 발급받은 세션 ID를 실어 GET /mcp 스트림이 정상 개방되는지 검증
+# # ==============================================================================
+# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# # 1. 세션 ID 발급
+# SID=$(curl -s -i -X POST "$GW/mcp" \
+#     -H "Content-Type: application/json" \
+#     -H "Accept: application/json, text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"sps-cli","version":"1.0"}}}' \
+#     | grep -i "^mcp-session-id:" | awk '{print $2}' | tr -d '\r')
+# echo "발급된 세션 ID: ${SID}"
+
+# # 2. 발급된 세션 ID로 GET /mcp 스트림 3초간 연결 확인
+# curl -s -i -N --max-time 3 "$GW/mcp" \
+#     -H "Accept: text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -H "Mcp-Session-Id: ${SID}"
+# echo ""
+
+# # ==============================================================================
+# # [6·7번 완성] MCP Streamable HTTP 정식 핸드셰이크 및 도구 목록(tools/list) 조회
+# # 목적: initialize로 mcp-session-id를 발급받은 뒤 tools/list까지 200 OK 실측
+# # ==============================================================================
+# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# # 1. initialize 호출하여 응답 헤더에서 mcp-session-id 추출
+# INIT_RESP=$(curl -s -i -X POST "$GW/mcp" \
+#     -H "Content-Type: application/json" \
+#     -H "Accept: application/json, text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"sps-cli","version":"1.0"}}}')
+
+# SID=$(echo "$INIT_RESP" | grep -i "^mcp-session-id:" | awk '{print $2}' | tr -d '\r')
+# echo "발급된 MCP 세션 ID: ${SID}"
+
+# # 2. notifications/initialized 알림 전송 (규격 준수)
+# curl -s -o /dev/null -X POST "$GW/mcp" \
+#     -H "Content-Type: application/json" \
+#     -H "Accept: application/json, text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -H "Mcp-Session-Id: ${SID}" \
+#     -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+# # 3. tools/list 호출 (실제 등록된 MCP 도구 목록 출력!)
+# echo "=== MCP 등록 도구 목록 (tools/list) ==="
+# curl -s -X POST "$GW/mcp" \
+#     -H "Content-Type: application/json" \
+#     -H "Accept: application/json, text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -H "Mcp-Session-Id: ${SID}" \
+#     -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | head -c 1200
+# echo ""
+
+# # ==============================================================================
+# # [1번 테스트] POST /gmail/send 직접 발송 200 OK 확인
+# # 목적: 수정된 스키마(recipient, subject, content)로 게이트웨이 경유 메일 발송 검증
+# # ==============================================================================
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# curl -s -i -X POST "https://sps-mcp-gateway-5v4kufkk.an.gateway.dev/gmail/send" \
+#     -H "Content-Type: application/json" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"recipient":"jeajea.park@gmail.com","subject":"SPS /gmail/send 직접 발송 확인","content":"게이트웨이 /gmail/send 200 OK 테스트 메일입니다."}'
+
+# 10. Agent Chat (POST /agent/chat — LangGraph AI 에이전트 대화)
+
+# # 목적: SPS LangGraph 에이전트에게 자연어 명령을 보내고 AI 응답(HTTP 200) 수신
+# # 주의: 요청 본문 키는 반드시 "user_input" 이어야 합니다.
+# curl -s -X POST "$GW/agent/chat" \
+#     -H "Content-Type: application/json" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"user_input": "안녕! 현재 사용 가능한 핵심 기능 3가지만 알려줘"}'
+# echo ""
+
+# # ==============================================================================
+# # [로그인 없이 MCP 직접 호출] CommonAuth 토큰으로 실제 MCP 도구(tools/call) 실행!
+# # 목적: 브라우저 OAuth 절차 없이 게이트웨이 /mcp로 바로 도구를 실행해 결과 수신
+# # ==============================================================================
+# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
+# set -a && source /etc/sps-harness/secrets.env && set +a
+# TOKEN=$(/data/vm_project/venv/bin/python -c "from common.auth import CommonAuth; print(CommonAuth().issue_access_token('jeaje'))")
+
+# # 1. MCP 세션 초기화 (mcp-session-id 발급)
+# SID=$(curl -s -i -X POST "$GW/mcp" \
+#     -H "Content-Type: application/json" \
+#     -H "Accept: application/json, text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"direct-cli","version":"1.0"}}}' \
+#     | grep -i "^mcp-session-id:" | awk '{print $2}' | tr -d '\r')
+
+# # 2. 세션 활성화 알림
+# curl -s -o /dev/null -X POST "$GW/mcp" \
+#     -H "Content-Type: application/json" \
+#     -H "Accept: application/json, text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -H "Mcp-Session-Id: ${SID}" \
+#     -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+# # 3. 실제 MCP 도구 호출 (예: get_current_checkpoint 실행!)
+# curl -s -X POST "$GW/mcp" \
+#     -H "Content-Type: application/json" \
+#     -H "Accept: application/json, text/event-stream" \
+#     -H "Authorization: Bearer ${TOKEN}" \
+#     -H "Mcp-Session-Id: ${SID}" \
+#     -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_current_checkpoint","arguments":{}}}'
+# echo ""

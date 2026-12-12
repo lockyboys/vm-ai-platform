@@ -28,10 +28,23 @@
 # ② GPU 서버 (turing-enigma-ai, L4)	    Google Cloud 콘솔 또는 gcloud	    gcloud compute instances start turing-enigma-ai --zone=<존>
 from __future__ import annotations
 
+from contextvars import ContextVar
 import importlib
 import os
 
 import config as project_config
+
+_ACTIVE_LLM_PROVIDER: ContextVar[str | None] = ContextVar("sps_active_llm_provider", default=None)
+
+
+def set_active_llm_provider(provider: str | None) -> None:
+    """현재 비동기 실행 컨텍스트에서 확정된 활성 LLM 공급자를 기록한다(하위 에이전트 재시도 생략용)."""
+    _ACTIVE_LLM_PROVIDER.set(provider)
+
+
+def get_active_llm_provider() -> str | None:
+    """현재 비동기 실행 컨텍스트의 활성 LLM 공급자를 반환한다."""
+    return _ACTIVE_LLM_PROVIDER.get()
 
 
 def available_providers() -> list[str]:

@@ -916,3 +916,251 @@ def stop_on_fatal_provider_error(error_text: str, node_name: str) -> None:
     print(f"{_config.MULTI_PERSONA_FATAL_PROVIDER_MARKER} {reason} — 리뷰를 멈춥니다. "
           f"노드={node_name} 원문={' '.join(error_text.split())[:300]}", flush=True)
     raise SystemExit(int(_config.MULTI_PERSONA_FATAL_PROVIDER_EXIT_CODE))
+
+
+# =============================================================================
+# Telegram 발송 공통 유틸리티 (crontab/main.py 등 공용)
+# =============================================================================
+def send_telegram_message(
+    text: str,
+    bot_token: str | None = None,
+    chat_id: str | int | None = None,
+    timeout: int = 15,
+    max_length: int = 4000,
+) -> dict[str, Any]:
+    """Telegram Bot API로 텍스트 메시지를 발송하고 응답 dict를 반환한다."""
+    import urllib.error
+    import urllib.request
+
+    token = (
+        bot_token
+        if bot_token is not None
+        else os.getenv("TELEGRAM_BOT_TOKEN")
+    )
+    raw_chat_id = (
+        str(chat_id)
+        if chat_id is not None
+        else os.getenv("TELEGRAM_CHAT_ID")
+    )
+    clean_token = (token or "").strip().strip('"').strip("'")
+    clean_chat_id = (raw_chat_id or "").strip().strip('"').strip("'")
+    if not clean_token or not clean_chat_id:
+        raise ValueError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured.")
+
+    safe_chat_id: int | str = (
+        int(clean_chat_id) if clean_chat_id.lstrip("-").isdigit() else clean_chat_id
+    )
+    safe_text = (text or "(요약 내용 없음)")[:max_length]
+    url = f"https://api.telegram.org/bot{clean_token}/sendMessage"
+    body = json.dumps({"chat_id": safe_chat_id, "text": safe_text}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        raise RuntimeError(f"Telegram HTTP {exc.code}: {detail}") from exc
+
+
+# =============================================================================
+# 공개 문서 수집·RAG 동기화 일반화 공통 함수 (2026-12-10)
+# - config.py에 기관별 정적 목록을 계속 늘리지 않고, 프로파일·출력 디렉터리에서
+#   런타임에 동적으로 수집 소스를 탐색하고 검증된 식별자로 수집·동기화를 위임한다.
+# =============================================================================
+_SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_PUBLIC_DOCUMENT_SALE_STATUSES = frozenset({"all", "selling", "discontinued"})
+_PUBLIC_DOCUMENT_TYPES = frozenset({"all", "terms"})
+
+
+def normalize_safe_identifier(
+    value: Any,
+    field_name: str = "identifier",
+    *,
+    max_length: int = 64,
+) -> str:
+    """경로 이탈·명령 주입을 막기 위해 식별자(소스 키·컬렉션명 등)를 소문자 슬러그로 검증한다.
+
+    목적: 오케스트레이터 도구와 공통 수집·RAG 함수가 외부 입력을 경로·인자로 쓰기 전에
+          영소문자·숫자·밑줄·하이픈 조합만 허용하도록 단일 경계 검사를 제공한다.
+    입력: value(원본 문자열), field_name(오류 메시지용 필드명), max_length(최대 길이)
+    출력: 공백 제거 및 소문자 정규화를 마친 안전한 식별자 문자열
+    주의: 빈 값, 경로 구분자('/', '\\\\', '..'), NUL, 허용 외 문자는 즉시 ValueError를 발생시킨다.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a non-empty string")
+    normalized = value.strip().lower()
+    if not normalized or len(normalized) > max_length:
+        raise ValueError(f"{field_name} must be 1..{max_length} characters")
+    if not _SAFE_IDENTIFIER_PATTERN.match(normalized):
+        raise ValueError(
+            f"{field_name} must match [a-z0-9][a-z0-9_-]*, got {value!r}"
+        )
+    return normalized
+
+
+def list_public_document_sources(
+    *,
+    profile_dir: Any = None,
+    crawler_output_dir: Any = None,
+) -> dict[str, list[str]]:
+    """정적 기관 목록 없이 프로파일·수집 출력 디렉터리에서 사용 가능한 공개 문서 소스를 동적 탐색한다.
+
+    목적: 기관이 늘어나도 config.py에 고정 목록을 추가하지 않고 파일시스템 기준으로
+          등록된 프로파일(*.json)과 기존 수집 출력 폴더를 즉시 조회하기 위함.
+    입력: profile_dir(선택, 미지정 시 config.PUBLIC_DOCUMENT_COLLECTOR['profile_dir']),
+          crawler_output_dir(선택, 미지정 시 BASE_DIR/crawler/multi/output)
+    출력: {"profiles": [...], "crawler_outputs": [...]} (안전한 식별자만 정렬 반환)
+    주의: 읽기 전용 함수이며 디렉터리가 없어도 빈 목록으로 안전하게 반환한다.
+    """
+    from pathlib import Path
+    import config as _config
+
+    profile_root = (
+        Path(profile_dir)
+        if profile_dir is not None
+        else Path(_config.PUBLIC_DOCUMENT_COLLECTOR["profile_dir"])
+    )
+    output_root = (
+        Path(crawler_output_dir)
+        if crawler_output_dir is not None
+        else Path(_config.BASE_DIR) / "crawler" / "multi" / "output"
+    )
+
+    profiles: list[str] = []
+    if profile_root.is_dir():
+        for path in sorted(profile_root.glob("*.json")):
+            if path.is_file():
+                try:
+                    profiles.append(normalize_safe_identifier(path.stem, "profile"))
+                except ValueError:
+                    continue
+
+    crawler_outputs: list[str] = []
+    if output_root.is_dir():
+        for path in sorted(output_root.iterdir()):
+            if path.is_dir():
+                try:
+                    crawler_outputs.append(normalize_safe_identifier(path.name, "source_key"))
+                except ValueError:
+                    continue
+
+    return {"profiles": sorted(set(profiles)), "crawler_outputs": sorted(set(crawler_outputs))}
+
+
+def collect_public_documents(
+    source_key: Any,
+    *,
+    limit: int = 0,
+    download: bool = True,
+    sale_status: str = "all",
+    doc_types: str = "all",
+    crawler_fn: Any = None,
+) -> dict[str, Any]:
+    """기관명 하드코딩 없이 지정된 source_key의 공개 문서 수집기를 실행하고 표준 요약을 반환한다.
+
+    목적: 오케스트레이터와 배치 스크립트가 특정 기관 구현에 묶이지 않고 동일한 검증 규칙과
+          반환 형식으로 구조화 공개 문서를 수집하도록 한다.
+    입력: source_key(수집 소스 식별자), limit(0이면 전체, 양수면 상한), download(PDF 저장 여부),
+          sale_status('all'|'selling'|'discontinued'), doc_types('all'|'terms'),
+          crawler_fn(테스트 주입용 실행 함수)
+    출력: {"source_key", "collected_at", "limit", "download", "sale_status", "doc_types", "result"}
+    주의: 잘못된 식별자·음수 limit·미지원 옵션은 실행 전에 ValueError로 차단한다.
+    """
+    key = normalize_safe_identifier(source_key, "source_key")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
+    if not isinstance(download, bool):
+        raise ValueError("download must be a boolean")
+    if sale_status not in _PUBLIC_DOCUMENT_SALE_STATUSES:
+        raise ValueError(f"sale_status must be one of {sorted(_PUBLIC_DOCUMENT_SALE_STATUSES)}")
+    if doc_types not in _PUBLIC_DOCUMENT_TYPES:
+        raise ValueError(f"doc_types must be one of {sorted(_PUBLIC_DOCUMENT_TYPES)}")
+
+    runner = crawler_fn
+    if runner is None:
+        from crawler.multi.run_insurer_crawler import run_crawler
+
+        runner = run_crawler
+
+    result = runner(
+        targets=key,
+        limit=limit,
+        download=download,
+        sale_status=sale_status,
+        doc_types=doc_types,
+    )
+    return {
+        "source_key": key,
+        "collected_at": now_kst_iso(),
+        "limit": limit,
+        "download": download,
+        "sale_status": sale_status,
+        "doc_types": doc_types,
+        "result": result,
+    }
+
+
+def sync_public_documents_to_rag(
+    source_key: Any,
+    *,
+    collection: str | None = None,
+    dry_run: bool = False,
+    rebuild_index: bool = True,
+    source_dir: Any = None,
+    rag_root: Any = None,
+    sync_fn: Any = None,
+) -> dict[str, Any]:
+    """수집된 공개 문서 PDF를 검증·분류하여 지정된 RAG 컬렉션 디렉터리에 동기화하고 인덱스를 갱신한다.
+
+    목적: 수집 완료 문서를 공통 검증(%PDF-/%%EOF) 후 RAG 저장소 및 벡터 인덱스에 반영한다.
+    입력: source_key(수집 소스 식별자), collection(미지정 시 config.PUBLIC_DOCUMENT_COLLECTOR['output_subdir']),
+          dry_run(True면 복사·인덱스 생성 없이 사전 검증만 수행), rebuild_index(벡터 인덱스 재구축 여부),
+          source_dir/rag_root/sync_fn(테스트 주입용)
+    출력: {"source_key", "collection", "dry_run", "rebuild_index", "synced_at", "result"}
+    주의: 원본 수집 폴더는 수정·삭제하지 않고, rag_root 지정 경로로만 복사·매니페스트를 기록한다.
+    """
+    from pathlib import Path
+    import config as _config
+
+    key = normalize_safe_identifier(source_key, "source_key")
+    default_collection = str(_config.PUBLIC_DOCUMENT_COLLECTOR.get("output_subdir") or "insurance_docs")
+    collection_key = normalize_safe_identifier(
+        collection if (isinstance(collection, str) and collection.strip()) else default_collection,
+        "collection",
+    )
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run must be a boolean")
+    if not isinstance(rebuild_index, bool):
+        raise ValueError("rebuild_index must be a boolean")
+
+    target_rag_root = (
+        Path(rag_root)
+        if rag_root is not None
+        else Path(_config.OUTPUT_PATH) / collection_key / key
+    )
+    syncer = sync_fn
+    if syncer is None:
+        from crawler.multi.run_insurer_crawler import sync_terms_to_rag
+
+        syncer = sync_terms_to_rag
+
+    result = syncer(
+        insurer=key,
+        dry_run=dry_run,
+        source_dir=Path(source_dir) if source_dir is not None else None,
+        rag_root=target_rag_root,
+        rebuild_faiss=rebuild_index,
+    )
+    return {
+        "source_key": key,
+        "collection": collection_key,
+        "dry_run": dry_run,
+        "rebuild_index": rebuild_index,
+        "synced_at": now_kst_iso(),
+        "result": result,
+    }

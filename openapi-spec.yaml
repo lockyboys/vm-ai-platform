@@ -1,9 +1,7 @@
-# Cloud Shell에서 실행 (3단계)
-# 1단계: 풀버전 openapi-spec.yaml 생성
-# cat << 'EOF' > ./openapi-spec.yaml
 swagger: "2.0"
 info:
   title: "SPS Gemini Agent & MCP Integrated Gateway"
+  description: "FastAPI LangGraph Agent와 SPS Harness MCP 서버를 완벽 통합 제공하는 종합 API Gateway"
   version: "1.0.0"
 schemes:
   - "https"
@@ -17,40 +15,45 @@ paths:
   # ==========================================
   /mcp:
     get:
-      operationId: getMcp
+      summary: "MCP 서버 정보 및 상태 확인"
+      operationId: "getMcp"
       x-google-backend:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp"
         path_translation: CONSTANT_ADDRESS
         deadline: 600.0
         disable_auth: true
       parameters:
-        - in: header
-          name: Authorization
-          type: string
+        - in: "header"
+          name: "Authorization"
+          type: "string"
           required: false
+          description: "Bearer Token Passthrough"
       responses:
         200:
-          description: MCP endpoint
+          description: "성공"
+
     post:
-      operationId: postMcp
+      summary: "MCP JSON-RPC 메시지 처리 (tools/list, tools/call 등)"
+      operationId: "postMcp"
       x-google-backend:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp"
         path_translation: CONSTANT_ADDRESS
         deadline: 600.0
         disable_auth: true
       parameters:
-        - in: header
-          name: Authorization
-          type: string
+        - in: "header"
+          name: "Authorization"
+          type: "string"
           required: false
-        - in: body
-          name: body
+          description: "Bearer Token Passthrough"
+        - in: "body"
+          name: "body"
           required: true
           schema:
-            type: object
+            type: "object"
       responses:
         200:
-          description: MCP JSON-RPC response
+          description: "성공"
 
   # ==========================================
   # 2. MCP 스트림 & 메시지 전송 엔드포인트
@@ -65,6 +68,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/sse"
         path_translation: CONSTANT_ADDRESS
         deadline: 600.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -82,6 +86,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/messages"
         path_translation: CONSTANT_ADDRESS
         deadline: 600.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -107,6 +112,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/authorize"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -119,6 +125,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/token"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -131,6 +138,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/register"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       parameters:
         - in: "body"
           name: "body"
@@ -149,6 +157,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/revoke"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -161,6 +170,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/oauth/google/callback"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -176,6 +186,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/openid-configuration"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -188,6 +199,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/openid-configuration/mcp"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -200,6 +212,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-authorization-server"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -212,6 +225,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-protected-resource"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -224,6 +238,211 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-protected-resource/mcp"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
+      responses:
+        200:
+          description: "성공"
+
+  /mcp/dev:
+    get:
+      summary: "MCP Dev 서버 정보 및 상태 확인"
+      operationId: "getMcpDev"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/dev"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 600.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+    post:
+      summary: "MCP Dev JSON-RPC 메시지 처리"
+      operationId: "postMcpDev"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/dev"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 600.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+    delete:
+      summary: "MCP Dev 세션 종료"
+      operationId: "deleteMcpDev"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/dev"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 60.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+  /.well-known/oauth-protected-resource/mcp/dev:
+    get:
+      summary: "MCP Dev OAuth Protected Resource Metadata"
+      operationId: "getOauthResourceMcpDev"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-protected-resource/mcp/dev"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 60.0
+        disable_auth: true
+      responses:
+        200:
+          description: "성공"
+
+  /mcp/db:
+    get:
+      summary: "MCP Db 서버 정보 및 상태 확인"
+      operationId: "getMcpDb"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/db"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 600.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+    post:
+      summary: "MCP Db JSON-RPC 메시지 처리"
+      operationId: "postMcpDb"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/db"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 600.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+    delete:
+      summary: "MCP Db 세션 종료"
+      operationId: "deleteMcpDb"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/db"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 60.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+  /.well-known/oauth-protected-resource/mcp/db:
+    get:
+      summary: "MCP Db OAuth Protected Resource Metadata"
+      operationId: "getOauthResourceMcpDb"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-protected-resource/mcp/db"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 60.0
+        disable_auth: true
+      responses:
+        200:
+          description: "성공"
+
+  /mcp/ops:
+    get:
+      summary: "MCP Ops 서버 정보 및 상태 확인"
+      operationId: "getMcpOps"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/ops"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 600.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+    post:
+      summary: "MCP Ops JSON-RPC 메시지 처리"
+      operationId: "postMcpOps"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/ops"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 600.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+    delete:
+      summary: "MCP Ops 세션 종료"
+      operationId: "deleteMcpOps"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/mcp/ops"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 60.0
+        disable_auth: true
+      parameters:
+        - in: "header"
+          name: "Authorization"
+          type: "string"
+          required: false
+          description: "Bearer Token Passthrough"
+      responses:
+        200:
+          description: "성공"
+
+  /.well-known/oauth-protected-resource/mcp/ops:
+    get:
+      summary: "MCP Ops OAuth Protected Resource Metadata"
+      operationId: "getOauthResourceMcpOps"
+      x-google-backend:
+        address: "https://subprime-glowworm-mundane.ngrok-free.dev/.well-known/oauth-protected-resource/mcp/ops"
+        path_translation: CONSTANT_ADDRESS
+        deadline: 60.0
+        disable_auth: true
       responses:
         200:
           description: "성공"
@@ -239,6 +458,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/gmail/read"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -261,6 +481,7 @@ paths:
         address: "https://subprime-glowworm-mundane.ngrok-free.dev/gmail/send"
         path_translation: CONSTANT_ADDRESS
         deadline: 60.0
+        disable_auth: true
       parameters:
         - in: "header"
           name: "Authorization"
@@ -296,89 +517,7 @@ paths:
           name: "body"
           required: true
           schema:
-            # Match ChatRequest so API clients send user_input rather than message.
             type: "object"
-            required: ["user_input"]
-            properties:
-              user_input:
-                type: "string"
-                minLength: 1
-                maxLength: 20000
-                pattern: '\S'
-                description: "제미나이 에이전트에게 실행할 업무 명령"
       responses:
         200:
           description: "성공"
-          schema:
-            type: "object"
-            required: ["result"]
-            properties:
-              result:
-                type: "string"
-        401:
-          description: "CommonAuth Bearer 인증 실패"
-        422:
-          description: "user_input 누락 또는 잘못된 입력"
-# EOF
-# # 2단계: 신규 Config 생성 (sps-mcp-cfg-v14)
-# gcloud api-gateway api-configs create sps-mcp-cfg-v19 \
-#     --api=sps-mcp-api \
-#     --openapi-spec=./openapi-spec.yaml \
-#     --display-name="SPS MCP Master Config v19 Full"
-
-# # 3단계: 게이트웨이 즉시 배포 (Update)
-# gcloud api-gateway gateways update sps-mcp-gateway \
-#     --location=asia-northeast1 \
-#     --api=sps-mcp-api \
-#     --api-config=sps-mcp-cfg-v19
-# cat << 'EOF' > run_full_test.sh
-# #!/bin/bash
-
-# GW="https://sps-mcp-gateway-5v4kufkk.an.gateway.dev"
-# CLIENT_ID="00914338-4226-46c0-80dc-5ac1b00f13d5"
-# CLIENT_SECRET="36ad13904852b83c31fa470edde628da861c014fd77ba3e792238c03a0b37807"
-
-# echo "=========================================================="
-# echo "      🚀 SPS MCP Master Gateway 전수 테스트               "
-# echo "=========================================================="
-
-# # 1. ChatGPT 연동 핵심 Discovery 검사
-# echo -n "1. OAuth Authorization Server Discovery: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/.well-known/oauth-authorization-server"
-
-# echo -n "2. OpenID Configuration Discovery: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/.well-known/openid-configuration"
-
-# echo -n "3. OAuth Protected Resource Metadata: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/.well-known/oauth-protected-resource/mcp"
-
-# # 2. OAuth 인증 흐름 검사
-# echo -n "4. Authorize Endpoint (리디렉션 확인): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/authorize?response_type=code&client_id=$CLIENT_ID"
-
-# echo -n "5. Token Endpoint (파라미터 검증 확인): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/token" -H "Content-Type: application/x-www-form-urlencoded" -d "grant_type=authorization_code"
-
-# # 3. MCP Core 통신 검사
-# echo -n "6. MCP Status (GET): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/mcp"
-
-# echo -n "7. MCP RPC (POST, 인증 미들웨어 도달 확인): "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/mcp" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-
-# # 4. 부가 서비스 라우팅 검사
-# echo -n "8. Gmail Read 라우팅: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" "$GW/gmail/read"
-
-# echo -n "9. Gmail Send 라우팅: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/gmail/send" -H "Content-Type: application/json" -d '{"to":"test@test.com"}'
-
-# echo -n "10. Agent Chat 라우팅: "
-# curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$GW/agent/chat" -H "Content-Type: application/json" -d '{"message":"hi"}'
-
-# echo "=========================================================="
-# echo "테스트 완료!"
-# EOF
-
-# chmod +x run_full_test.sh
-# ./run_full_test.sh

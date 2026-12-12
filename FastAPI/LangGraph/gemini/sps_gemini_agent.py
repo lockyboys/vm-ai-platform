@@ -125,17 +125,31 @@ def create_mcp_client() -> MultiServerMCPClient:
             subject = CommonAuth().verify_token(BEARER_TOKEN, expected_type="access")["sub"]
         except AuthenticationError:
             pass
-    token = generate_and_inject_jwt(subject)
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json, text/event-stream",
-        "User-Agent": "SPS-Gemini-Agent/1.0"
-    }
+    import time, httpx
+
+    class _DynamicCommonAuth(httpx.Auth):
+        # MCP 요청 시 토큰 만료를 감지해 50분마다 자동 재발급하는 httpx 인증기
+        def __init__(self, subj: str) -> None:
+            self._subject = subj
+            self._token = ""
+            self._issued_at = 0.0
+
+        def auth_flow(self, request: httpx.Request):
+            if not self._token or (time.time() - self._issued_at > 3000):
+                self._token = generate_and_inject_jwt(self._subject)
+                self._issued_at = time.time()
+            request.headers["Authorization"] = f"Bearer {self._token}"
+            yield request
+
     return MultiServerMCPClient({
         "sps_harness": {
             "transport": "streamable_http",
             "url": os.getenv("SPS_MCP_URL", MCP_URL),
-            "headers": headers
+            "headers": {
+                "Accept": "application/json, text/event-stream",
+                "User-Agent": "SPS-Gemini-Agent/1.0",
+            },
+            "auth": _DynamicCommonAuth(subject),
         }
     })
 
