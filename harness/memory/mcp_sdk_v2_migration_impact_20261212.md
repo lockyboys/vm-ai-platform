@@ -70,7 +70,7 @@ INFO: "POST /mcp HTTP/1.1" 400 Bad Request
 | `harness/mcp/server_factory.py` | 19 | 프로파일 서버 생성 (`FastMCP(...)`, `AuthSettings`, `ClientRegistrationOptions`) |
 | `harness/mcp/sps_harness_server.py` | 41 | 루트 서버 생성, `_CombinedMcpHttpApp` |
 | `harness/mcp/tool_registry.py` | 14 | 타입 힌트 및 도구 등록 |
-| `harness/mcp/mcp_harness_server.py` | 15 | 별도 하네스 서버 (현역 여부 **미확인**) |
+| ~~`harness/mcp/mcp_harness_server.py`~~ | 15 | **비현역 확정 — 범위 제외** (2026-12-12 검증: 프로젝트 내 import 0건, `/etc/systemd/system/` 참조 0건, 실행 프로세스 0개) |
 | `harness/tests/test_oauth_http.py` | 10 | OAuth HTTP 테스트 |
 
 ### 2.2 SDK 내부 API `_tool_manager` 의존 — v2에서 보장되지 않음
