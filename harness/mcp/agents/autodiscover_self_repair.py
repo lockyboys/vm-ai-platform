@@ -107,17 +107,55 @@ def _work_dir(name: str) -> Path:
 # ---------------------------------------------------------------------------
 # 순수 함수 (테스트 대상)
 # ---------------------------------------------------------------------------
-def build_repair_task(name: str, report: dict) -> str:
+MAX_ONBOARD_RESULTS = 5         # 작업문에 넣는 검색 결과 수 상한(토큰 절약)
+
+
+def onboard_summary(path: Any) -> str:
+    """온보딩 검색 증빙(onboard_search.json)을 작업문용 몇 줄로 줄인다 (2026-11-15 LuckyBoys "자가 수리 2·3단계").
+
+    왜: 메리츠 수리 때 AI 는 오류 한 줄만 받아 '시작 주소가 블로그/안내 페이지였다'는 원인을 볼 수 없었다.
+    내용: 결과·고른 공식 호스트·건너뛴 호스트·시작 주소·검색 결과(제목|주소, 앞 MAX_ONBOARD_RESULTS개).
+    파일이 없으면 '없음', 깨진 JSON 이면 '읽기 실패'(수리 자체는 막지 않는다).
+    잘못된 입력(경로 문자열·Path 가 아님, 빈 값) → ValueError.
+    """
+    if not isinstance(path, (str, Path)) or not str(path):
+        raise ValueError("path must be a file path")
+    file = Path(path)
+    if not file.is_file():
+        return "없음"
+    try:
+        data = json.loads(file.read_text(encoding="utf-8", errors="replace"))
+    except (json.JSONDecodeError, OSError) as error:
+        return f"읽기 실패({type(error).__name__})"
+    if not isinstance(data, dict):
+        return "읽기 실패(JSON 객체 아님)"
+    starts = [s.get("url") for s in data.get("start_urls") or [] if isinstance(s, dict)]
+    results = [f"  - {str(r.get('title', ''))[:60]} | {r.get('url', '')}"
+               for r in (data.get("results") or [])[:MAX_ONBOARD_RESULTS] if isinstance(r, dict)]
+    return "\n".join([f"결과={data.get('result')} 공식 호스트={data.get('host')} "
+                      f"건너뛴 호스트={data.get('skipped_hosts', [])}",
+                      f"시작 주소={starts}", "검색 결과:", *results])
+
+
+def _default_onboard_path(name: str) -> Path:
+    """수집기 출력 폴더의 onboard_search.json 경로(config 의 OUTPUT_PATH·output_subdir 로 만든다)."""
+    base = Path(str(getattr(config, "OUTPUT_PATH", ROOT / "outputs")))
+    return base / str(config.PUBLIC_DOCUMENT_COLLECTOR["output_subdir"]) / name / "onboard_search.json"
+
+
+def build_repair_task(name: str, report: dict, onboard_path: Any = None) -> str:
     """NEEDS_NEW_RULE 보고서로 PARTNER에게 줄 한국어 작업문을 만든다(12000자 이하).
 
     승인 값(source_write/commit)과 수리 범위는 작업문이 아니라 호출 경계에서 고정되므로
     여기서는 안내만 한다(모델이 무시해도 execute_change_set이 적용 전에 거부한다).
+    2026-11-15: 시작 주소 선택 증빙(onboard_summary)을 함께 넣는다(onboard_path 없으면 기본 위치).
     """
     failure = report.get("failure") or {}
     evidence_text = ""
     evidence_path = failure.get("evidence") or ""
     if evidence_path and Path(evidence_path).is_file():
         evidence_text = Path(evidence_path).read_text(encoding="utf-8", errors="replace")[:MAX_EVIDENCE_CHARS]
+    onboard_text = onboard_summary(onboard_path if onboard_path is not None else _default_onboard_path(name))
     allowed = "\n".join(f"  - {p}" for p in _SETTINGS["allowed_paths"])
     tests = json.dumps(_SETTINGS["regression_tests"], ensure_ascii=False)
     task = f"""[자동 탐색 자기 수리] 프로파일 '{name}' 자동 탐색이 처음 보는 유형의 실패로 멈췄다(NEEDS_NEW_RULE).
@@ -126,9 +164,14 @@ def build_repair_task(name: str, report: dict) -> str:
 증빙 파일: {evidence_path or '없음'}
 증빙 내용(앞부분):
 {evidence_text}
+시작 주소 선택 증빙: {onboard_text}
 
 해야 할 일:
 1. read_repair_source로 아래 파일을 읽고(sha256 확인) 이 오류가 나는 원인을 코드에서 찾는다.
+   시작 주소·공식 호스트가 원인으로 보이면(블로그·안내 페이지 등) 사이트 이름을 넣지 말고 일반 규칙을 점검한다:
+   수집기 search_start_urls·is_excluded_onboard_host(공식 호스트 고르기),
+   탐색기 pick_start_link·site_home·content_calls·has_document_signal(메뉴 따라가기·문서 목록 판정).
+   키워드·제외 호스트 같은 설정 값은 config.py 에 있고 고칠 수 없으니, 설정 변경이 필요하면 고치지 말고 보고한다.
 2. 이 오류를 재현하는 unittest(regression_test, 잘못된 입력 포함)를 만든다. SOURCE_PATH 변수의 후보 파일을
    대상으로 하고(import 부작용이 있으면 AST로 대상 함수만 분리), 네트워크·브라우저 없이. 원본에서는 실패해야 한다.
 3. 원인을 고치는 최소 변경을 old_code(파일에 정확히 한 번 나오는 원문) → new_code로 만든다.

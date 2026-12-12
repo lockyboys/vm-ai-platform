@@ -10,8 +10,7 @@
 #                     MCP 도구 수를 늘리지 않으려고 새 도구 대신 기존 도구의 동작으로 넣음)
 # =============================================================================
 # 이 파일은 무엇을 하나요?
-# - git_add와 git_stage_delete는 사용자가 고른 파일만 커밋 준비 상태로 만듭니다.
-# - git_stage_manage는 스테이징 조회·추가·해제·전체해제·선택만 유지를 한 도구로 제공합니다.
+# - git_stage_manage는 스테이징 조회·추가(stage)·삭제반영(stage_delete)·해제·전체해제·선택유지·커밋풀기를 한 도구로 제공합니다.
 #   uncommit: 최근 커밋을 풀어 staged로 되돌립니다(파일 내용 그대로, 풀기 전 HEAD는 백업 ref로 보존).
 # - git_commit은 준비된 파일이 예상한 목록과 같을 때만 커밋합니다.
 # 주의: 관련 없는 파일이 섞이면 커밋하지 않으며, 원격 저장소로 push하지 않습니다.
@@ -129,8 +128,8 @@ def _staged_paths() -> list[str]:
     return sorted(line for line in result.stdout.splitlines() if line)
 
 
-def git_add(paths: list[str], dry_run: bool = True) -> dict:
-    """Stage explicit existing files; deletions and broad pathspecs are rejected."""
+def _stage_existing_files(paths: list[str], dry_run: bool = True) -> dict:
+    """git_stage_manage(action='stage') 내부 구현: 존재하는 명시적 파일만 스테이징한다."""
     normalized_paths = _validate_paths(paths)
     arguments = ["add"]
     if dry_run:
@@ -253,12 +252,12 @@ def git_apply_cached_patch(
     }
 
 
-def git_stage_delete(paths: list[str], dry_run: bool = True) -> dict:
-    """Stage only explicit tracked files that have already been deleted."""
+def _stage_deleted_files(paths: list[str], dry_run: bool = True) -> dict:
+    """git_stage_manage(action='stage_delete') 내부 구현: 이미 삭제된 추적 파일만 스테이징한다."""
     normalized_paths = _validate_paths(paths, allow_deleted=True)
     for path in normalized_paths:
         if (PROJECT_ROOT / path).exists():
-            raise ValueError("git_stage_delete accepts only already-deleted files.")
+            raise ValueError("stage_delete accepts only already-deleted files.")
 
     arguments = ["add", "--update"]
     if dry_run:
@@ -378,8 +377,8 @@ def git_commit(
 # =============================================================================
 GIT_STAGE_MANAGE_ACTIONS = (
     "status",        # 현재 staged 파일과 변경 종류(A/M/D/R...) 조회
-    "stage",         # 존재하는 파일 스테이징(git_add 위임)
-    "stage_delete",  # 이미 지운 추적 파일의 삭제 스테이징(git_stage_delete 위임)
+    "stage",         # 존재하는 파일 스테이징(_stage_existing_files 호출)
+    "stage_delete",  # 이미 지운 추적 파일의 삭제 스테이징(_stage_deleted_files 호출)
     "unstage",       # 지정한 staged 파일만 스테이징 해제
     "unstage_all",   # staged 파일 전체 스테이징 해제
     "keep_only",     # 지정한 파일만 남기고 나머지 staged 파일 해제
@@ -534,7 +533,7 @@ def git_stage_manage(
     Working-tree files are never modified or deleted.
     dry_run=True (default) returns the plan without changing the index.
     - status: list staged paths with change type (A/M/D/R...).
-    - stage / stage_delete: same rules as git_add / git_stage_delete.
+    - stage / stage_delete: stage explicit existing files or already-deleted tracked files.
     - unstage: unstage the given paths (each must currently be staged).
     - unstage_all: unstage every staged path (takes no paths).
     - keep_only: keep only the given staged paths and unstage everything else.
@@ -560,11 +559,11 @@ def git_stage_manage(
     if normalized_action == "status":
         return {"action": "status", "staged": _staged_entries()}
 
-    # 추가 계열은 기존 검증 규칙을 그대로 재사용한다(비밀파일·제외폴더 차단 포함).
+    # 추가·삭제 반영은 내부 헬퍼를 통해 기존 검증 규칙을 그대로 적용한다(비밀파일·제외폴더 차단 포함).
     if normalized_action == "stage":
-        return {"action": "stage", **git_add(requested, dry_run=dry_run)}
+        return {"action": "stage", **_stage_existing_files(requested, dry_run=dry_run)}
     if normalized_action == "stage_delete":
-        return {"action": "stage_delete", **git_stage_delete(requested, dry_run=dry_run)}
+        return {"action": "stage_delete", **_stage_deleted_files(requested, dry_run=dry_run)}
 
     staged_before = _staged_paths()
 

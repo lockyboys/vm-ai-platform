@@ -14,9 +14,9 @@ from langgraph.graph import END, START, StateGraph
 
 from harness.mcp.tools.multi_persona_tools import PROJECT_ROOT
 from harness.mcp.tools.git_mutation_tools import (
-    git_add,
     git_apply_cached_patch,
     git_commit,
+    git_stage_manage,
 )
 from harness.mcp.tools.patch_tools import source_patch
 from harness.mcp.tools.pytest_tools import run_pytest_verification
@@ -242,8 +242,8 @@ def _pytest_tool(test_paths: list[str], title: str) -> dict:
 
 @tool("sps_git_add_exact")
 def _git_add_tool(paths: list[str], dry_run: bool) -> dict:
-    """명시된 파일만 Git 인덱스에 올리거나 사전 검사한다."""
-    return git_add(paths, dry_run=dry_run)
+    """명시된 파일만 git_stage_manage(action='stage')로 Git 인덱스에 올리거나 사전 검사한다."""
+    return git_stage_manage(action="stage", paths=paths, dry_run=dry_run)
 
 
 @tool("sps_git_add_selected_patch")

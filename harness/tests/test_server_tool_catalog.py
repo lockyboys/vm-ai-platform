@@ -111,7 +111,6 @@ def test_backup_tools_are_exposed_in_fastmcp_catalog() -> None:
         "mongodb_backup_collection",
         "mongodb_backup_verify",
         "mongodb_backup_delete",
-        "mongodb_delete_backup",
     }.issubset(tool_names)
 
 

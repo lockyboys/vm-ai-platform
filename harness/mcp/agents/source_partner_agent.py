@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
 import config as project_config
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, tool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -366,6 +366,51 @@ def _build_model() -> Any:
         "model provider must be 'gemini', 'ollama', 'openai' or 'claude' (SPS_SOURCE_PARTNER_MODEL_PROVIDER)")
 
 
+# 2026-12-06: 글자로 쓴 도구 호출 블록. gemma4 등 일부 Ollama 모델은 native tool_calls 대신
+# 본문에 <tool_code>도구이름(키=값, ...)</tool_code> 를 출력한다(자가 수리 보고서 실측).
+_TEXT_TOOL_BLOCK = re.compile(r"<tool_code>(.*?)</tool_code>", re.DOTALL)
+
+
+def _text_tool_calls(text: Any, tool_names: set[str]) -> list[dict[str, Any]]:
+    """본문의 <tool_code> 블록을 LangChain tool_calls 목록으로 바꾼다.
+
+    안전 규칙(실행이 아니라 '해석'만 한다):
+    - ast로 문법만 읽고 eval/exec는 하지 않는다.
+    - 호출 이름이 이번 그래프에 묶인 도구 이름(tool_names)일 때만 받는다.
+    - 인자는 키워드 인자이고 값이 리터럴(문자열·숫자·리스트 등)일 때만 받는다.
+    - 하나라도 해석할 수 없는 호출은 버린다. 해석 결과가 없으면 빈 목록을 돌려준다.
+    """
+    import ast
+    import uuid
+
+    if not isinstance(text, str) or "<tool_code>" not in text:
+        return []
+    calls: list[dict[str, Any]] = []
+    for block in _TEXT_TOOL_BLOCK.findall(text):
+        try:
+            tree = ast.parse(block.strip(), mode="exec")
+        except SyntaxError:
+            continue  # 문법이 깨진 블록은 통째로 건너뛴다
+        for stmt in tree.body:
+            # 문장 하나가 '이름(...)' 호출 하나여야 한다(속성 호출 os.system 등은 거부)
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            call = stmt.value
+            if not isinstance(call.func, ast.Name) or call.func.id not in tool_names:
+                continue
+            if call.args:
+                continue  # 위치 인자는 어떤 매개변수인지 알 수 없어 받지 않는다
+            try:
+                args = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords if kw.arg}
+            except (ValueError, SyntaxError):
+                continue  # 리터럴이 아닌 값(함수 호출 등)은 거부
+            if len(args) != len(call.keywords):
+                continue  # **kwargs 펼치기는 거부
+            calls.append({"name": call.func.id, "args": args,
+                          "id": f"text_call_{uuid.uuid4().hex[:12]}", "type": "tool_call"})
+    return calls
+
+
 def build_source_partner_graph(*, model: Any, tools: Sequence[BaseTool], system_prompt: str | None = None):
     """LangChain 모델과 ToolNode가 실제로 왕복하는 PARTNER LangGraph를 컴파일한다.
 
@@ -374,6 +419,8 @@ def build_source_partner_graph(*, model: Any, tools: Sequence[BaseTool], system_
     """
     prompt = _PARTNER_SYSTEM_PROMPT if system_prompt is None else system_prompt
     bound_model = model.bind_tools(list(tools))
+    # 글자 도구 호출 해석 때 허용할 이름 목록(이 그래프에 묶인 도구만)
+    tool_names = {getattr(t, "name", "") for t in tools}
 
     async def partner_node(state: MessagesState) -> dict[str, Any]:
         # 시스템 역할을 매 호출에 고정해 도구 결과 뒤의 후속 판단에도 정책이 유지되게 한다.
@@ -381,6 +428,12 @@ def build_source_partner_graph(*, model: Any, tools: Sequence[BaseTool], system_
             SystemMessage(content=prompt),
             *state["messages"],
         ])
+        # 2026-12-06: native tool_calls가 없고 본문에 <tool_code> 호출이 있으면 tool_calls로 바꿔
+        # ToolNode가 실제로 실행하게 한다. 해석 결과가 없으면 응답을 그대로 둔다(기존 동작 유지).
+        if not getattr(response, "tool_calls", None):
+            text_calls = _text_tool_calls(getattr(response, "content", None), tool_names)
+            if text_calls:
+                response = AIMessage(content=response.content, tool_calls=text_calls)
         return {"messages": [response]}
 
     def route_after_partner(state: MessagesState) -> str:

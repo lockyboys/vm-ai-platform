@@ -3,7 +3,7 @@
 검증 의도:
 - scope_guard: off는 기존과 완전히 같고(기록도 없음), audit은 막지 않고 기록만, enforce는
   admin scope가 없을 때만 막는지 확인한다. 도구 인자는 감사 로그에 남지 않아야 한다.
-- 서버 등록부: ADMIN_TOOL_NAMES 7개가 실제로 등록돼 있고, 등록 전에 가드로 감싸는지 확인한다.
+- 서버 등록부: ADMIN_TOOL_NAMES 5개가 실제로 등록돼 있고, 등록 전에 가드로 감싸는지 확인한다.
 - OAuth 설정: 필수 scope는 그대로 두고 관리자 scope만 "발급 가능"하게 추가됐는지 확인한다
   (필수 scope에 admin을 넣으면 admin 없는 토큰이 전부 거부되는 사고를 막기 위함).
 """
@@ -136,13 +136,20 @@ def test_async_tool_and_signature_are_preserved(monkeypatch, audit_log):
 
 
 def test_every_admin_tool_is_registered_and_wrapped_before_registration():
-    source = SERVER_SOURCE.read_text(encoding="utf-8")
-    guard_at = source.index("globals()[_admin_tool_name] = admin_scope_required(")
-    first_registration_at = source.index("mcp.tool()(source_search)")
-    assert guard_at < first_registration_at  # 등록 전에 감싸야 감싼 함수가 등록된다.
+    from harness.mcp import sps_harness_server
+
+    # 전체 호환 서버(/mcp)와 분리 서버(/mcp/dev, /mcp/db, /mcp/ops) 모두 등록 시점에 가드가 감싸졌는지 확인한다.
+    all_tools = {t.name: t for t in sps_harness_server.mcp._tool_manager.list_tools()}
+    split_tools = {}
+    for server in sps_harness_server.PROFILE_SERVERS.values():
+        for tool in server._tool_manager.list_tools():
+            split_tools[tool.name] = tool
 
     for name in scope_guard.ADMIN_TOOL_NAMES:
-        assert re.search(rf"^mcp\.tool\(\)\({re.escape(name)}\)$", source, re.MULTILINE), name
+        assert name in all_tools, name
+        assert getattr(all_tools[name].fn, "_sps_admin_scope_wrapped", False) is True, name
+        assert name in split_tools, name
+        assert getattr(split_tools[name].fn, "_sps_admin_scope_wrapped", False) is True, name
 
 
 def _settings(**overrides) -> HarnessOAuthSettings:

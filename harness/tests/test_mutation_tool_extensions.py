@@ -62,7 +62,7 @@ def test_git_stage_delete_rejects_existing_file(
     monkeypatch.setattr(git_mutation_tools, "PROJECT_ROOT", tmp_path)
 
     with pytest.raises(ValueError, match="already-deleted"):
-        git_mutation_tools.git_stage_delete(["utils.py"])
+        git_mutation_tools.git_stage_manage("stage_delete", ["utils.py"])
 
 
 def test_git_stage_delete_allows_one_missing_tracked_file(
@@ -82,7 +82,7 @@ def test_git_stage_delete_allows_one_missing_tracked_file(
 
     monkeypatch.setattr(git_mutation_tools, "_run_git", fake_run)
 
-    result = git_mutation_tools.git_stage_delete(["utils.py"], dry_run=True)
+    result = git_mutation_tools.git_stage_manage("stage_delete", ["utils.py"], dry_run=True)
     assert result["requested_paths"] == ["utils.py"]
     assert result["staged_paths"] == ["utils.py"]
     assert ["add", "--update", "--dry-run", "--verbose", "--", "utils.py"] in calls

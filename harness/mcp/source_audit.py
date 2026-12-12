@@ -171,9 +171,10 @@ def _log_client_info(tool_name: str) -> None:
     )
 
 
-def _record(tool_name: str, file_names: list[str], accuracy: float | None) -> None:
+def _record(tool_name: str, file_names: list[str], accuracy: float | None, *, tool_result: Any = None) -> None:
     """파일 경로마다 id를 발급해 harness_source_audit 1건을 등록 Verified SQL로 넣는다. 실패는 로그만."""
     settings = config.SOURCE_AUDIT
+    issued_ids: list[str] = []
     for file_name in file_names:
         try:
             audit_id = _issue_audit_id()
@@ -195,8 +196,72 @@ def _record(tool_name: str, file_names: list[str], accuracy: float | None) -> No
                 parameters_json=json.dumps(parameters, ensure_ascii=False),
                 apply=True,
             )
+            issued_ids.append(audit_id)
         except Exception:  # noqa: BLE001 - 감사 기록 실패가 도구를 멈추면 안 된다.
             LOGGER.warning("harness_source_audit 기록 실패: tool=%s file=%s", tool_name, file_name, exc_info=True)
+    if tool_name in {"source_patch", "source_write", "source_delete", "source_rename"} and file_names:
+        try:
+            from harness.mcp.tools.edit_growth_memory import record_automatic_edit_outcome
+
+            record_automatic_edit_outcome(
+                tool_name=tool_name,
+                file_paths=file_names,
+                result=tool_result,
+                audit_ids=issued_ids,
+            )
+        except Exception:  # noqa: BLE001 - 회고 기록 실패가 원래 도구 결과를 막지 않는다.
+            LOGGER.warning("MongoDB 수정 회고 자동 기록 실패: tool=%s", tool_name, exc_info=True)
+
+
+
+# 수정 직전 반복 실수 가드(check_edit_growth_guard) 적용 대상 도구.
+_GUARD_MUTATION_TOOLS = frozenset({"source_write", "source_patch", "source_delete", "source_rename"})
+
+
+def _pre_execution_target_files(tool_name: str, arguments: dict[str, Any]) -> list[str]:
+    """도구 실행 직전 인자에서 수정 대상 파일 경로 목록을 추출한다."""
+    if tool_name == "source_rename":
+        src = str(arguments.get("source_path") or "").strip()
+        return [src] if src else []
+    if tool_name == "source_patch":
+        import re
+        patch_text = str(arguments.get("patch_text") or arguments.get("patch") or "")
+        paths = [m.strip() for m in re.findall(r"^\+\+\+\s+b/(.+)$", patch_text, flags=re.MULTILINE)]
+        if paths:
+            return list(dict.fromkeys(paths))
+    path = str(arguments.get("path") or "").strip()
+    return [path] if path else []
+
+
+def _run_edit_growth_guard(tool_name: str, arguments: dict[str, Any]) -> None:
+    """실제 소스 수정 직전에 반복 실수 가드를 검사한다. enforce 차단(PermissionError)만 전파한다."""
+    if tool_name not in _GUARD_MUTATION_TOOLS:
+        return
+    if tool_name in _DRY_RUN_TOOLS and arguments.get("dry_run", True):
+        return
+    target_files = _pre_execution_target_files(tool_name, arguments)
+    if not target_files:
+        return
+    try:
+        from harness.mcp.tools.edit_growth_memory import check_edit_growth_guard
+    except Exception:  # noqa: BLE001 - 가드 모듈 import 실패가 도구를 막지 않는다.
+        LOGGER.warning("edit_growth_memory 가드 로드 실패: tool=%s", tool_name, exc_info=True)
+        return
+    for file_path in target_files:
+        try:
+            guard_res = check_edit_growth_guard(file_path, tool_name=tool_name)
+            if guard_res.get("warnings"):
+                LOGGER.warning(
+                    "edit_growth_guard 경고(mode=%s, tool=%s, file=%s): %s",
+                    guard_res.get("mode"),
+                    tool_name,
+                    file_path,
+                    " | ".join(guard_res["warnings"][:3]),
+                )
+        except PermissionError:
+            raise
+        except Exception:  # noqa: BLE001 - 가드 내부 오류는 로그만 남긴다.
+            LOGGER.warning("edit_growth_guard 검사 실패: tool=%s file=%s", tool_name, file_path, exc_info=True)
 
 
 def source_audit_recorded(tool_function: F) -> F:
@@ -211,6 +276,8 @@ def source_audit_recorded(tool_function: F) -> F:
 
     @functools.wraps(tool_function)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        pre_arguments = _bound_arguments(tool_function, args, kwargs)
+        _run_edit_growth_guard(tool_name, pre_arguments)
         result = tool_function(*args, **kwargs)  # 실패하면 예외가 그대로 올라가고 기록하지 않는다.
         try:
             _log_client_info(tool_name)  # 클라이언트 식별값 수집용 로그(기록 여부와 무관하게 남김)
@@ -218,7 +285,7 @@ def source_audit_recorded(tool_function: F) -> F:
             if tool_name in _DRY_RUN_TOOLS and arguments.get("dry_run", True):
                 return result
             accuracy = _pass_ratio(result) if tool_name == "run_pytest_verification" else None
-            _record(tool_name, _target_files(tool_name, arguments, result), accuracy)
+            _record(tool_name, _target_files(tool_name, arguments, result), accuracy, tool_result=result)
         except Exception:  # noqa: BLE001 - 결과 해석 오류도 도구 결과를 막지 않는다.
             LOGGER.warning("harness_source_audit 기록 준비 실패: tool=%s", tool_name, exc_info=True)
         return result
@@ -228,4 +295,5 @@ def source_audit_recorded(tool_function: F) -> F:
         wrapper.__signature__ = inspect.signature(tool_function, eval_str=True)  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001
         LOGGER.warning("도구 %s 의 시그니처를 미리 해석하지 못했습니다. 기본 시그니처를 사용합니다.", tool_name)
+    wrapper._sps_source_audit_wrapped = True  # type: ignore[attr-defined]
     return wrapper  # type: ignore[return-value]

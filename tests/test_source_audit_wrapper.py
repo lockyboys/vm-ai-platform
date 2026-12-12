@@ -188,5 +188,69 @@ def test_server_wraps_all_source_tools_before_registration():
     """등록부 대조: 서버가 감사 대상 도구 전부를 mcp.tool() 등록 전에 감싸는지 확인한다."""
     server_source = Path("harness/mcp/sps_harness_server.py").read_text(encoding="utf-8")
     wrap_at = server_source.index("source_audit_recorded(globals()[_audit_tool_name])")
+
     for tool_name in source_audit.SOURCE_AUDIT_TASK_TYPES:
         assert wrap_at < server_source.index(f"mcp.tool()({tool_name})")
+
+
+def test_wrapper_enforce_mode_blocks_repeated_mistake_on_source_write(tmp_path, monkeypatch):
+    """enforce 모드에서 반복 실수 파일에 대한 source_write 호출은 실행 전에 차단된다."""
+    import pytest
+    from harness.mcp.source_audit import source_audit_recorded
+    from harness.mcp.tools import edit_growth_memory as egm
+
+    monkeypatch.setattr(egm, "FALLBACK_JSONL_PATH", tmp_path / "retro.jsonl")
+    monkeypatch.setattr(egm, "_mongo_collection", lambda: None)
+    monkeypatch.setenv("SPS_EDIT_GROWTH_GUARD_MODE", "enforce")
+
+    for _ in range(2):
+        egm.save_edit_retrospective(
+            file_path="harness/mcp/guarded_target.py",
+            outcome="FAILED",
+            went_wrong=["반복 오류"],
+            root_cause="필수 인자 누락",
+            learned_rules=["시그니처 확인"],
+            tags=["guard"],
+        )
+
+    called = {"count": 0}
+
+    @source_audit_recorded
+    def source_write(path: str, content: str) -> dict:
+        called["count"] += 1
+        return {"ok": True, "path": path}
+
+    with pytest.raises(PermissionError, match="EDIT_GROWTH_GUARD:enforce"):
+        source_write(path="harness/mcp/guarded_target.py", content="x = 1")
+
+    assert called["count"] == 0
+
+
+def test_wrapper_enforce_mode_allows_dry_run_source_patch(tmp_path, monkeypatch):
+    """enforce 모드라도 source_patch의 dry_run=True 호출은 차단하지 않는다."""
+    from harness.mcp.source_audit import source_audit_recorded
+    from harness.mcp.tools import edit_growth_memory as egm
+
+    monkeypatch.setattr(egm, "FALLBACK_JSONL_PATH", tmp_path / "retro.jsonl")
+    monkeypatch.setattr(egm, "_mongo_collection", lambda: None)
+    monkeypatch.setenv("SPS_EDIT_GROWTH_GUARD_MODE", "enforce")
+
+    for _ in range(2):
+        egm.save_edit_retrospective(
+            file_path="harness/mcp/guarded_target.py",
+            outcome="FAILED",
+            went_wrong=["반복 오류"],
+            root_cause="필수 인자 누락",
+            learned_rules=["시그니처 확인"],
+            tags=["guard"],
+        )
+
+    @source_audit_recorded
+    def source_patch(patch_text: str, dry_run: bool = True) -> dict:
+        return {"ok": True, "dry_run": dry_run, "paths": ["harness/mcp/guarded_target.py"]}
+
+    res = source_patch(
+        patch_text="--- a/harness/mcp/guarded_target.py\n+++ b/harness/mcp/guarded_target.py\n",
+        dry_run=True,
+    )
+    assert res["ok"] is True

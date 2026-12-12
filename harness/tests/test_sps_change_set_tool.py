@@ -108,9 +108,9 @@ def test_change_set_dry_run_checks_patch_and_stage_without_mutation(monkeypatch)
     )
     monkeypatch.setattr(
         module,
-        "git_add",
-        lambda paths, dry_run=True: stage_calls.append((list(paths), dry_run))
-        or {"dry_run": dry_run, "requested_paths": list(paths), "staged_paths": []},
+        "git_stage_manage",
+        lambda action, paths=None, dry_run=True: stage_calls.append((list(paths or []), dry_run))
+        or {"action": action, "dry_run": dry_run, "requested_paths": list(paths or []), "staged_paths": []},
     )
 
     result = module.run_change_set(_work_order(), dry_run=True)
@@ -181,7 +181,7 @@ def test_selected_hunks_stage_after_pytest_in_same_graph(monkeypatch):
     )
     monkeypatch.setattr(
         module,
-        "git_add",
+        "git_stage_manage",
         lambda *args, **kwargs: pytest.fail("whole-file git add must not run"),
     )
     monkeypatch.setattr(
@@ -233,11 +233,11 @@ def test_apply_runs_patch_tests_and_separate_git_add(monkeypatch):
     )
     monkeypatch.setattr(
         module,
-        "git_add",
-        lambda paths, dry_run=True: stage_calls.append((list(paths), dry_run))
+        "git_stage_manage",
+        lambda action, paths=None, dry_run=True: stage_calls.append((list(paths or []), dry_run))
         or {
             "dry_run": dry_run,
-            "requested_paths": list(paths),
+            "requested_paths": list(paths or []),
             "staged_paths": [] if dry_run else ["harness/example.py"],
         },
     )
@@ -296,8 +296,8 @@ def test_failed_tests_reverse_patch_and_do_not_stage(monkeypatch):
     )
     monkeypatch.setattr(
         module,
-        "git_add",
-        lambda paths, dry_run=True: stage_calls.append((list(paths), dry_run)) or {},
+        "git_stage_manage",
+        lambda action, paths=None, dry_run=True: stage_calls.append((list(paths or []), dry_run)) or {},
     )
     monkeypatch.setattr(
         module,
@@ -348,8 +348,8 @@ def test_patch_execution_does_not_require_separate_write_approval(monkeypatch):
     )
     monkeypatch.setattr(
         module,
-        "git_add",
-        lambda paths, dry_run=True: {"staged_paths": list(paths)},
+        "git_stage_manage",
+        lambda action, paths=None, dry_run=True: {"staged_paths": list(paths or [])},
     )
     monkeypatch.setattr(module, "_write_change_set_evidence", lambda *args: "evidence.json")
 
@@ -404,9 +404,9 @@ def test_approved_source_write_runs_before_tests_and_git_add(monkeypatch):
     )
     monkeypatch.setattr(
         module,
-        "git_add",
-        lambda paths, dry_run=True: stage_calls.append((list(paths), dry_run))
-        or {"staged_paths": list(paths)},
+        "git_stage_manage",
+        lambda action, paths=None, dry_run=True: stage_calls.append((list(paths or []), dry_run))
+        or {"staged_paths": list(paths or [])},
     )
     monkeypatch.setattr(module, "_write_change_set_evidence", lambda *args: "evidence.json")
 
@@ -428,7 +428,7 @@ def test_commit_waits_for_approval_after_source_staging(monkeypatch):
     monkeypatch.setattr(module, "_staged_paths", lambda: [])
     monkeypatch.setattr(module, "source_patch", lambda text, dry_run=True: _patch_receipt(dry_run))
     monkeypatch.setattr(module, "run_pytest_verification", lambda paths, title="": {"success": True})
-    monkeypatch.setattr(module, "git_add", lambda paths, dry_run=True: {"staged_paths": list(paths)})
+    monkeypatch.setattr(module, "git_stage_manage", lambda action, paths=None, dry_run=True: {"staged_paths": list(paths or [])})
     monkeypatch.setattr(module, "_write_change_set_evidence", lambda *args: "evidence.json")
     commit_calls = []
     monkeypatch.setattr(module, "git_commit", lambda **kwargs: commit_calls.append(kwargs), raising=False)
@@ -446,7 +446,7 @@ def test_confirmed_commit_runs_dry_run_then_commit(monkeypatch):
     monkeypatch.setattr(module, "_staged_paths", lambda: [])
     monkeypatch.setattr(module, "source_patch", lambda text, dry_run=True: _patch_receipt(dry_run))
     monkeypatch.setattr(module, "run_pytest_verification", lambda paths, title="": {"success": True})
-    monkeypatch.setattr(module, "git_add", lambda paths, dry_run=True: {"staged_paths": list(paths)})
+    monkeypatch.setattr(module, "git_stage_manage", lambda action, paths=None, dry_run=True: {"staged_paths": list(paths or [])})
     monkeypatch.setattr(module, "_write_change_set_evidence", lambda *args: "evidence.json")
     commit_calls = []
     monkeypatch.setattr(
@@ -475,7 +475,7 @@ def test_dry_run_persists_source_hashes_and_patch_plan(monkeypatch, tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     monkeypatch.setattr(module, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(patch_tools, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(module, "git_add", lambda *args, **kwargs: {})
+    monkeypatch.setattr(module, "git_stage_manage", lambda *args, **kwargs: {})
     result = module.run_change_set(_work_order(), dry_run=True)
 
     report = json.loads((tmp_path / result["evidence_path"]).read_text())
@@ -524,7 +524,7 @@ def test_real_apply_receipt_exists_before_pytest(monkeypatch, tmp_path):
     import subprocess
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     monkeypatch.setattr(module, "_staged_paths", lambda: [])
-    monkeypatch.setattr(module, "git_add", lambda *a, **k: {})
+    monkeypatch.setattr(module, "git_stage_manage", lambda *a, **k: {})
     observed = []
 
     def verify_receipt(paths, title=""):
@@ -579,13 +579,13 @@ def test_real_patch_changes_source_then_stages_after_pytest(monkeypatch, tmp_pat
         events.append(("source_patch", dry_run))
         return result
 
-    real_git_add = module.git_add
-    def stage(paths, dry_run=True):
+    real_git_stage = module.git_stage_manage
+    def stage(action, paths=None, dry_run=True):
         # git add 요청은 실제 파일 적용과 pytest 성공 이후에만 허용한다.
         assert "pytest" in events
         assert source.read_text(encoding="utf-8") == "OLD = False\n"
         events.append(("git_add", dry_run))
-        return real_git_add(paths, dry_run=dry_run)
+        return real_git_stage(action=action, paths=paths, dry_run=dry_run)
 
     def verify(paths, title=""):
         assert source.read_text(encoding="utf-8") == "OLD = False\n"
@@ -598,7 +598,7 @@ def test_real_patch_changes_source_then_stages_after_pytest(monkeypatch, tmp_pat
         return {"success": True, "exit_code": 0, "results": []}
 
     monkeypatch.setattr(module, "source_patch", apply_patch)
-    monkeypatch.setattr(module, "git_add", stage)
+    monkeypatch.setattr(module, "git_stage_manage", stage)
     monkeypatch.setattr(module, "run_pytest_verification", verify)
 
     result = module.run_change_set(_work_order(), dry_run=False)
@@ -643,13 +643,13 @@ def test_real_source_write_changes_file_then_stages_after_pytest(monkeypatch, tm
         events.append(("source_write", kwargs["path"]))
         return result
 
-    real_git_add = module.git_add
-    def stage(paths, dry_run=True):
+    real_git_stage = module.git_stage_manage
+    def stage(action, paths=None, dry_run=True):
         # 실제 index 변경은 source_write와 pytest 확인이 끝난 뒤에만 수행한다.
         assert "pytest" in events
         assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
         events.append(("git_add", dry_run))
-        return real_git_add(paths, dry_run=dry_run)
+        return real_git_stage(action=action, paths=paths, dry_run=dry_run)
 
     def verify(paths, title=""):
         assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
@@ -662,7 +662,7 @@ def test_real_source_write_changes_file_then_stages_after_pytest(monkeypatch, tm
         return {"success": True, "exit_code": 0, "results": []}
 
     monkeypatch.setattr(module, "source_write", write_source)
-    monkeypatch.setattr(module, "git_add", stage)
+    monkeypatch.setattr(module, "git_stage_manage", stage)
     monkeypatch.setattr(module, "run_pytest_verification", verify)
 
     result = module.run_change_set(work_order, dry_run=False)

@@ -134,5 +134,16 @@ def apply_source_proposal(
         project_root=PROJECT_ROOT)
     logger.info("apply_source_proposal: job=%s source=%s applied=%s rolled_back=%s",
                 job_id, relative, state.get("applied"), state.get("rolled_back"))
+    if isinstance(state, dict) and (state.get("applied") or state.get("rolled_back")):
+        try:
+            from harness.mcp.tools.edit_growth_memory import record_automatic_edit_outcome
+
+            record_automatic_edit_outcome(
+                tool_name="apply_source_proposal",
+                file_paths=[relative],
+                result=state,
+            )
+        except Exception:  # noqa: BLE001 - 회고 기록 실패가 적용 결과를 막지 않는다.
+            logger.warning("apply_source_proposal 회고 기록 실패: %s", source_path, exc_info=True)
     return {**plan, "job_id": job_id, "proposed_path": str(proposed_path.relative_to(PROJECT_ROOT)),
             **state}
