@@ -6,6 +6,8 @@ Fixes applied:
 2. Managed deprecation warnings for community packages.
 3. Updated Gemini model defaults to 'gemini-1.5-flash' / 'gemini-2.5-flash'.
 4. Retained full CommonDatabase integration with fallback logic.
+5. [FIX] Corrected RAG query extraction to target the last HumanMessage.
+6. [FIX] Guaranteed DB resource release using try-finally.
 """
 """LangGraph Long-term Memory Agent with CommonDatabase & Robust Role Fallback"""
 
@@ -316,8 +318,17 @@ def print_token_usage(result, node_name):
 def agent_node(state: AgentState):
     """[Agent Node] RAG 컨텍스트를 주입받고, 필요시 도구 호출 여부를 결정하는 에이전트"""
     logger.info("agent_node 실행 (RAG 분석 및 도구 판단 중...)")
-    user_query = state["messages"][-1].content if state["messages"] else ""
     
+    # [수정] state["messages"][-1]이 ToolMessage일 경우를 대비하여 가장 최근의 HumanMessage를 탐색
+    user_query = ""
+    for msg in reversed(state["messages"]):
+        if isinstance(msg, HumanMessage):
+            user_query = msg.content
+            break
+    
+    if not user_query:
+        user_query = state["messages"][-1].content if state["messages"] else ""
+
     context_text = ""
     if retriever:
         docs = retriever.invoke(user_query)
@@ -421,27 +432,30 @@ graph = builder.compile(checkpointer=memory_saver)
 
 # 8. 실행 테스트
 if __name__ == "__main__":
-    if db:
-        try:
-            if db.ping_mariadb():
-                logger.info("MariaDB 핑 테스트 통과! 데이터베이스가 정상 작동 중입니다.")
-        except Exception as e:
-            logger.error(f"MariaDB 핑 테스트 실패: {e}")
+    try:
+        if db:
+            try:
+                if db.ping_mariadb():
+                    logger.info("MariaDB 핑 테스트 통과! 데이터베이스가 정상 작동 중입니다.")
+            except Exception as e:
+                logger.error(f"MariaDB 핑 테스트 실패: {e}")
 
-    thread_config = {"configurable": {"thread_id": "persistent-session-luckyboys"}}
-    
-    # 첫 번째 대화: 사고 접수 및 메일 확인 요청
-    query1 = "운동하다가 계단에서 넘어져 발목 골절이 발생했어. 내 지메일 접수 내역 확인해줘."
-    print(f"\n질문 1: {query1}\n" + "="*60)
-    result1 = graph.invoke({"messages": [("user", query1)]}, thread_config)
-    print("\n[답변 1]:\n", result1.get("verified_response", ""))
-    
-    # 두 번째 대화: 이전 맥락을 기억한 상태로 캘린더 일정 연동 및 서류 요청
-    query2 = "아까 말한 그 건에 대해 구글 캘린더 일정까지 추가로 확인해서 상해보험 청구 서류 알려줘."
-    print(f"\n질문 2: {query2}\n" + "="*60)
-    result2 = graph.invoke({"messages": [("user", query2)]}, thread_config)
-    print("\n[답변 2]:\n", result2.get("verified_response", ""))
-    
-    # DB 연결 안전 종료
-    if db:
-        db.close()
+        thread_config = {"configurable": {"thread_id": "persistent-session-luckyboys"}}
+        
+        # 첫 번째 대화: 사고 접수 및 메일 확인 요청
+        query1 = "운동하다가 계단에서 넘어져 발목 골절이 발생했어. 내 지메일 접수 내역 확인해줘."
+        print(f"\n질문 1: {query1}\n" + "="*60)
+        result1 = graph.invoke({"messages": [("user", query1)]}, thread_config)
+        print("\n[답변 1]:\n", result1.get("verified_response", ""))
+        
+        # 두 번째 대화: 이전 맥락을 기억한 상태로 캘린더 일정 연동 및 서류 요청
+        query2 = "아까 말한 그 건에 대해 구글 캘린더 일정까지 추가로 확인해서 상해보험 청구 서류 알려줘."
+        print(f"\n질문 2: {query2}\n" + "="*60)
+        result2 = graph.invoke({"messages": [("user", query2)]}, thread_config)
+        print("\n[답변 2]:\n", result2.get("verified_response", ""))
+        
+    finally:
+        # [수정] 예외 발생 시에도 DB 연결을 안전하게 해제
+        if db:
+            db.close()
+            logger.info("MariaDB 연결이 안전하게 종료되었습니다.")

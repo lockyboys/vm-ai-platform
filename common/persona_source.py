@@ -89,7 +89,11 @@ class PersonaSource:
         중복은 첫 번째만 남기고, 마지막 통합 1회를 위해 max_personas - 1개까지만 남긴다.
         """
         text = self.content_text(content)
-        lines = [l for l in text.splitlines() if l.strip().upper().startswith("PLAN:")]
+        # 2026-11-16 LuckyBoys "2라운드 계획 무효 파악": ORCHESTRATOR 가 '**PLAN: A, B**' 처럼 마크다운 꾸밈(굵게·코드·
+        # 제목·목록 기호)을 붙여 써서 'PLAN:' 으로 시작하는 줄을 못 찾고 PLAN_INVALID 가 됐다(11/14·11/15 같은 출력).
+        # 줄 앞뒤의 꾸밈 기호만 벗겨 읽는다(이름 판정 규칙은 그대로).
+        stripped = [l.strip().strip("*`#>-_ ").strip() for l in text.splitlines()]
+        lines = [l for l in stripped if l.upper().startswith("PLAN:")]
         if not lines:
             return None, []
         names = [n.strip().upper() for n in re.split(r"[,\s→>]+", lines[-1].split(":", 1)[1]) if n.strip()]

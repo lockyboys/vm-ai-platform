@@ -4,11 +4,15 @@ LangGraph Long-term Memory Agent with CommonDatabase & Robust Path Setup
 Fixes applied:
 1. Updated Google Embedding model from 'models/embedding-001' to 'text-embedding-004'.
 2. Managed deprecation warnings for community packages.
-3. Updated Gemini model defaults to 'gemini-1.5-flash' / 'gemini-2.5-flash'.
+3. Updated Gemini model defaults to 'gemini-1.5-flash' (fixed invalid 'gemini-3.5-flash-lite').
 4. Retained full CommonDatabase integration with fallback logic.
 5. Applied try...finally pattern in __main__ to prevent MariaDB connection leak.
 6. Guarded user query extraction in agent_node using get_message_text for multimodal robustness.
 7. Fixed RAG query extraction in agent_node to reliably traverse and retrieve the latest user question.
+8. Preserved all tools including TavilySearch, Gmail, and Google Calendar.
+9. Implemented RAG context caching in agent_node to eliminate duplicate searches during tool loops.
+10. Enhanced verifier_node prompt by injecting user query and RAG context for strict fact-checking.
+11. Reinforced agent_node system prompt with strict groundedness constraints.
 """
 """LangGraph Long-term Memory Agent with CommonDatabase & Robust Role Fallback"""
 
@@ -271,14 +275,19 @@ def search_google_calendar(query: str) -> str:
         logger.error(f"Google Calendar API 직접 조회 실패: {e}")
         return f"[Google Calendar 조회 실패] 일정 조회 중 에러가 발생했습니다: {str(e)}"
 
+# 도구 구성 (최소 수정 원칙에 따라 기존 TavilySearch 유지)
 tavily_tool = TavilySearch(max_results=3)
 agent_tools = [tavily_tool, search_gmail_messages, search_google_calendar]
 
 # 5. LLM 초기화 및 도구 바인딩
 def create_gemini_llm(temperature: float = 1.0, enable_grounding: bool = False):
+    """
+    안정적인 Gemini 모델 인스턴스 생성
+    - [수정 근거]: 유효하지 않은 모델명 'gemini-3.5-flash-lite'로 인한 404 예외 방지. 공식 배포 표준 모델 'gemini-1.5-flash'를 기본값으로 지정
+    """
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     kwargs = {
-        "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        "model": os.getenv("GEMINI_MODEL", "gemini-1.5-flash"),
         "google_api_key": api_key,
         "temperature": temperature,
         "max_retries": 3,
@@ -350,13 +359,16 @@ def print_token_usage(result, node_name):
 # ==========================================
 
 def agent_node(state: AgentState):
-    """[Agent Node] RAG 컨텍스트를 주입받고, 필요시 도구 호출 여부를 결정하는 에이전트"""
+    """
+    [Agent Node] RAG 컨텍스트를 주입받고, 필요시 도구 호출 여부를 결정하는 에이전트
+    - [수정 근거 1]: 도구 실행 루프 재진입 시 기존 context_text를 재사용하여 불필요한 중복 FAISS 검색 방지
+    - [수정 근거 2]: 프롬프트 엔지니어링 강화: 약관 외 사실 임의 추측 금지 지침 추가
+    """
     logger.info("agent_node 실행 (RAG 분석 및 도구 판단 중...)")
-    # [핵심 수정] 도구 실행 결과(ToolMessage)가 끝에 오더라도 최신 사용자 질문을 탐색하여 RAG 검색 질의로 활용
     user_query = _extract_latest_user_query(state.get("messages", []))
     
-    context_text = ""
-    if retriever and user_query:
+    context_text = state.get("rag_context", "")
+    if not context_text and retriever and user_query:
         try:
             docs = retriever.invoke(user_query)
             context_text = "\n".join([d.page_content for d in docs])
@@ -367,6 +379,7 @@ def agent_node(state: AgentState):
         content=(
             "너는 상해보험 및 이커머스 CS 전문 AI 에이전트야.\n"
             "복수 약관 참고 자료와 사용자 사고 내용을 바탕으로 지급사유, 면책사항, 필요서류를 안내해.\n"
+            "약관이나 도구 결과에서 확인되지 않는 내용은 임의로 추측하지 말고 확인 불가 사실을 명시해.\n"
             "필요하다면 Tavily 웹 검색, Gmail 검색, 구글 캘린더 일정 검색 도구를 적극적으로 활용해.\n\n"
             f"[통합 보험 약관 참고 자료]:\n{context_text}"
         )
@@ -382,13 +395,30 @@ def agent_node(state: AgentState):
     }
 
 def verifier_node(state: AgentState):
-    """[Verifier Node] 에이전트의 초안을 구글 검색으로 교차 검증하고 최종 답변을 완성하는 노드"""
+    """
+    [Verifier Node] 에이전트의 초안을 구글 검색으로 교차 검증하고 최종 답변을 완성하는 노드
+    - [수정 근거]: draft 단독 검증 시 원본 질문과 약관 문맥이 누락되어 사실관계 검증이 불가능한 결함 해소
+    """
     logger.info("verifier_node 실행 (구글 그라운딩 교차 검증 중...)")
     draft = state.get("draft_response", "")
+    user_query = _extract_latest_user_query(state.get("messages", []))
+    rag_context = state.get("rag_context", "약관 컨텍스트 없음")
     
     verifier_prompt = [
-        SystemMessage(content="상해보험 안내 초안을 최신 규정 및 구글 실시간 검색으로 팩트체크하여 오류를 바로잡고 친절하게 정돈해줘."),
-        HumanMessage(content=draft)
+        SystemMessage(
+            content=(
+                "너는 상해보험 안내 전문 검증관이야.\n"
+                "제시된 [사용자 질문]과 [약관 참고 자료]를 바탕으로 [안내 초안]의 사실 일치 여부를 교차 검증해.\n"
+                "최신 규정 및 실시간 검색으로 팩트체크하여 약관에 위배되거나 오류가 있는 내용은 바로잡고 친절하게 정돈해줘."
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"[사용자 질문]:\n{user_query}\n\n"
+                f"[약관 참고 자료]:\n{rag_context}\n\n"
+                f"[안내 초안]:\n{draft}"
+            )
+        )
     ]
     verified_response = verifier_llm.invoke(verifier_prompt)
     print_token_usage(verified_response, "Verifier Node")

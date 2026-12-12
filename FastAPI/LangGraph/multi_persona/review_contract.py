@@ -11,8 +11,9 @@ HEADINGS = ("## 1. 전문가적 견해 및 종합 평가", "## 2. 위험도 및 
 _MODULE_SUFFIXES = tuple(importlib.machinery.all_suffixes())
 
 
-def build_review_query(path, code, previous_error=""):
+def build_review_query(path, code, previous_error="", user_instruction=""):
     """프롬프트 구분자만 줄바꿈하고 입력 소스의 escape는 보존합니다."""
+    user_note = str(user_instruction).strip() if user_instruction else ""
     return (
         f"Python 소스 리뷰: {path}\n메모리·동시성·예외·리소스 해제를 확인하세요.\n"
         "LangChain/LangGraph가 있으면 설계 검토에 PROMPT_ENGINEER를 포함하세요.\n"
@@ -26,6 +27,10 @@ def build_review_query(path, code, previous_error=""):
         "의존성 교체)을 추가하거나 빼지 마세요. 더 고치고 싶은 점은 2번 진단에 '수정 불필요(제안)'로만 적으세요.\n"
         "2번에서 수정이 필요하다고 지목한 함수는 3번에서 실행 코드까지 실제로 고치고 근거를 설명하세요. "
         "주석과 표현만 바꾼 코드는 수정으로 간주하지 않습니다. 수정 불필요한 진단은 명확히 구분하세요.\n"
+        + (
+            f"사용자 수정 지시사항(요청된 변경을 최우선으로 반영하고, 지정한 수치·조건을 임의로 축소하거나 생략하지 마세요):\n{user_note}\n"
+            if user_note else ""
+        )
         + (f"이전 실행 오류 로그(원인과 재현 조건을 분석해 수정안에 반영):\n{previous_error}\n" if previous_error else "")
         + "\n입력 소스:\n```python\n" + code + "\n```"
     )

@@ -101,7 +101,18 @@ def _human_message(task: str, carried: list[tuple[str, str]], instruction: str) 
     parts = [f"[실패 작업]\n{task}"]
     parts += [f"[{persona} 산출물]\n{text[:MAX_CARRY_CHARS]}" for persona, text in carried]
     parts.append(f"[이번 단계 지시]\n{instruction}")
+    parts.append(TOOL_HONESTY_WARNING)       # 2026-11-16: 모든 단계에 도구 결과 지어내기 금지 경고
     return "\n\n".join(parts)
+
+
+# 2026-11-16 LuckyBoys "OLLAMA 에게 도구를 부르지 않고 결과를 지어내지 않도록 경고": 11/14 수리 기록에서 모델이
+# 실제 도구 호출 없이 '<tool_code>…<tool_output>…' 텍스트로 가짜 sha256·가짜 소스를 써 아무것도 고치지 못했다.
+TOOL_HONESTY_WARNING = (
+    "[도구 사용 규칙 — 반드시 지킬 것]\n"
+    "- 파일 읽기·수정·테스트는 실제 도구 호출(tool call)로만 한다. <tool_code>, <tool_output>, print(도구(...)) 같은 "
+    "텍스트로 도구를 부른 척하거나 결과를 흉내 내지 않는다.\n"
+    "- 도구 결과에 없는 sha256·소스 내용·테스트 결과·성공 보고를 지어내지 않는다.\n"
+    "- 도구를 쓸 수 없거나 결과가 없으면 '도구 호출 못 함' 또는 '미확인'이라고 그대로 쓴다.")
 
 
 def _validate_scope_paths(paths: Any, label: str) -> list[str]:

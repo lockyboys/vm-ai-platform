@@ -1066,6 +1066,8 @@ class AgentState(MessagesState):
     persona_index: int
     verifier_call_count: int
     verifier_retry_count: int
+    # 검증 실패 사유를 retry_persona_node와 graph_agent_call에 전달하기 위한 상태 필드
+    verification_errors: list[str]
 
 def safe_invoke_llm(llm, messages, node_name: str):
     try:
@@ -1172,10 +1174,25 @@ def graph_agent_call(state: AgentState):
     prompt = getattr(AdvancedPersonas, f"{persona}_PROMPT", AdvancedPersonas.REVIEWER_PROMPT)
     web = f" Tavily 상한 {MAX_TAVILY_CALLS}회." if agent_tools else " Tavily를 사용할 수 없습니다."
     original_request = get_message_text(state["messages"][0]).strip() if state.get("messages") else ""
-    persona_input = HumanMessage(content=(
-        f"사용자 요청:\\n{original_request}\\n\\n"
-        "다른 페르소나의 답변은 전달하지 않습니다. 독립적으로 맡은 역할의 결과만 작성하세요."
-    ))
+    # 목적: PARTNER가 앞선 페르소나 진단(persona_outputs)과 재시도 오류(verification_errors)를 실제로 반영하도록 한다.
+    # 이유: 기존에는 모든 페르소나에 original_request만 넘겨 PARTNER가 검토 결과를 보지 못한 채 단독 수정했다.
+    # 주의점: 일반 진단 페르소나는 편향 방지를 위해 기존처럼 독립 입력(original_request만)을 유지한다.
+    prior_outputs = list(state.get("persona_outputs") or [])
+    retry_errors = list(state.get("verification_errors") or [])
+    if persona == "PARTNER" and prior_outputs:
+        findings_block = "\n\n".join(prior_outputs)
+        retry_block = ("\n\n이전 검증 실패 사유(반드시 해결):\n" + "\n".join(f"- {e}" for e in retry_errors)) if retry_errors else ""
+        persona_input = HumanMessage(content=(
+            f"사용자 요청:\n{original_request}\n\n"
+            f"앞선 페르소나 검토 결과:\n{findings_block}{retry_block}\n\n"
+            "위 검토 결과를 모두 반영해 최종 Python 소스 전체를 한 번만 출력하세요."
+        ))
+    else:
+        retry_block = ("\n\n이전 검증 실패 사유(반드시 해결):\n" + "\n".join(f"- {e}" for e in retry_errors)) if retry_errors else ""
+        persona_input = HumanMessage(content=(
+            f"사용자 요청:\n{original_request}{retry_block}\n\n"
+            "다른 페르소나의 답변은 전달하지 않습니다. 독립적으로 맡은 역할의 결과만 작성하세요."
+        ))
     if persona == "PARTNER":
         output_rule = (
             "\\n당신은 계획에서 전체 수정 소스를 출력하는 유일한 페르소나입니다. "
@@ -1252,13 +1269,20 @@ def verifier_node(state: AgentState):
               "## 1. 전문가적 견해 및 종합 평가\n## 2. 위험도 및 진단 리포트\n"
               "## 3. 최종 수정 전체 소스 코드\n3번에는 입력 소스 전체를 생략 없이 넣으세요.")
     if int(state.get("verifier_call_count", 0)) >= MAX_VERIFIER_CALLS or int(state.get("llm_call_count", 0)) >= MAX_TOTAL_LLM_CALLS:
-        return {"final_response": "", "verification_succeeded": False}
+        return {"final_response": "", "verification_succeeded": False, "verification_errors": ["검증 호출 상한 초과"]}
     response = safe_invoke_llm(verifier_llm, [SystemMessage(content=prompt), HumanMessage(content=f"요청/소스:\n{original}\n초안:\n{state.get('draft_response', '')}")], "verifier_node")
     final = get_message_text(response).strip()
     if final.startswith("[시스템 경고]"):
         final = ""
+    # 목적: 그래프 내부 verifier_node에서 출력 계약(validate_review)을 즉시 검증해 자가 교정 루프를 작동시킨다.
+    # 이유: 기존에는 main 종료 후에만 validate_review를 검사해 누락 섹션·수정 미반영 시 retry_persona가 돌지 않았다.
+    # 주의점: 빈 응답이거나 validate_review 오류가 1건이라도 있으면 verification_succeeded=False로 retry_persona를 유도한다.
+    validation_errors = validate_review(final, original) if final else ["검증 응답이 비었습니다."]
+    verification_ok = bool(final) and not validation_errors
     return {"messages": [AIMessage(content=final)] if final else [], "final_response": final,
-            "verification_succeeded": bool(final), "verifier_call_count": int(state.get("verifier_call_count", 0)) + 1,
+            "verification_succeeded": verification_ok,
+            "verification_errors": validation_errors,
+            "verifier_call_count": int(state.get("verifier_call_count", 0)) + 1,
             "llm_call_count": int(state.get("llm_call_count", 0)) + 1}
 
 
@@ -1266,7 +1290,9 @@ def retry_persona_node(state: AgentState):
     """검증 실패 후 페르소나 재요청 내용을 상태에 추가합니다."""
     persona = state.get("persona", "REVIEWER")
     prompt = getattr(AdvancedPersonas, f"{persona}_PROMPT", AdvancedPersonas.REVIEWER_PROMPT)
-    return {"messages": [HumanMessage(content=f"검증 응답이 비었습니다. 답변을 완성하세요.\n{prompt}\n초안:\n{state.get('draft_response', '')}")],
+    errors = list(state.get("verification_errors") or [])
+    reason = "\n".join(f"- {err}" for err in errors) if errors else "검증 응답이 비었습니다."
+    return {"messages": [HumanMessage(content=f"검증에 실패했습니다. 아래 오류를 해결해 답변을 완성하세요.\n{reason}\n{prompt}\n초안:\n{state.get('draft_response', '')}")],
             "verifier_retry_count": int(state.get("verifier_retry_count", 0)) + 1}
 
 
@@ -1351,6 +1377,12 @@ if __name__ == "__main__":
         default=None,
         help="이전 오류를 읽고 실행 오류를 저장할 파일 경로"
     )
+    # 2026-12-08: review_python_source가 전달하는 사용자 수정 지시사항 파일 경로(없으면 기존과 동일).
+    parser.add_argument(
+        "--instruction-path",
+        default=None,
+        help="사용자 수정 지시사항이 담긴 파일 경로"
+    )
     # 2026-11-02: MCP 리뷰 job마다 전용 폴더를 받아 review.md / proposed.py를 그 안에 쓴다.
     # 지정하지 않으면 기존처럼 원본 옆 <stem>.review.md / <stem>.proposed.py에 쓴다(직접 실행 호환).
     parser.add_argument(
@@ -1394,12 +1426,20 @@ if __name__ == "__main__":
             raise ValueError(f"오류 경로가 파일이 아닙니다: {error_path}")
         previous_error = error_path.read_text(encoding="utf-8")
 
+    instruction_path = Path(args.instruction_path).expanduser().resolve() if args.instruction_path else None
+    user_instruction = ""
+    if instruction_path and instruction_path.exists():
+        if not instruction_path.is_file():
+            raise ValueError(f"지시사항 경로가 파일이 아닙니다: {instruction_path}")
+        user_instruction = instruction_path.read_text(encoding="utf-8")
+
     config = cast(
         RunnableConfig,
         {"configurable": {"thread_id": "luckyboys-multi-persona-session"}},
     )
 
-    query = build_review_query(source_path, target_code, previous_error)
+    query = build_review_query(source_path, target_code, previous_error,
+                               user_instruction=user_instruction)
     
     # 전체 소스가 포함된 프롬프트를 콘솔에 덤프하지 않아 실행 결과가 잘리지 않게 합니다.
     print(f"[입력 준비] 소스={source_path}, 입력 문자 수={len(query)}")

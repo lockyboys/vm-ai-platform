@@ -57,6 +57,26 @@ PROJECT_ROOT = Path(project_config.PROJECT_ROOT).resolve()
 REVIEW_SOURCE = PROJECT_ROOT / project_config.MULTI_PERSONA_REVIEW_PROVIDERS[
     project_config.MULTI_PERSONA_REVIEW_DEFAULT_PROVIDER]["cli"]
 
+# 2026-12-08: 사용자 수정 지시사항(instruction) 최대 길이(과도한 프롬프트 팽창 방지).
+MAX_INSTRUCTION_CHARS = 20000
+
+
+def _normalize_instruction(instruction: str | None) -> str | None:
+    """사용자 수정 지시사항을 검증·정제하고 비밀값을 마스킹한다.
+
+    - None 또는 공백뿐인 문자열은 None으로 취급한다.
+    - 문자열이 아니거나 MAX_INSTRUCTION_CHARS를 넘으면 ValueError를 발생시킨다.
+    """
+    if instruction is None:
+        return None
+    if not isinstance(instruction, str):
+        raise ValueError("instruction must be text")
+    cleaned = instruction.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_INSTRUCTION_CHARS:
+        raise ValueError(f"instruction must be at most {MAX_INSTRUCTION_CHARS} characters")
+    return _mask_secrets(cleaned)
 
 def _review_cli(provider: str | None) -> tuple[str, Path, list[str]]:
     """provider 이름을 검사하고 (이름, 리뷰 CLI 경로, CLI 추가 인자)를 돌려준다.
@@ -640,7 +660,16 @@ def _run_feedback_rounds(request: dict, job_dir: Path, source: Path, first_propo
         # 2026-11-14: 공용 CLI(--provider를 받는 CLI)에는 라운드별 작업 AI 온도를 넘긴다(전용 CLI는 이 인자를 모름).
         temperature = _round_temperature(number) if "--provider" in provider_args else None
         temp_args = ["--agent-temperature", str(temperature)] if temperature is not None else []
+        # 2026-12-08: 재시도 라운드에서도 사용자 수정 지시사항이 빠지지 않도록 instruction.txt를 함께 넘긴다.
+        inst_args: list[str] = []
+        if request.get("instruction") and "--provider" in provider_args:
+            inst_file = job_dir / "instruction.txt"
+            if not inst_file.is_file():
+                inst_file.write_text(_mask_secrets(str(request["instruction"])), encoding="utf-8")
+                inst_file.chmod(0o600)
+            inst_args = ["--instruction-path", str(inst_file)]
         command = [str(PROJECT_ROOT / "venv/bin/python"), "-u", str(review_cli), *provider_args, *temp_args,
+                   *inst_args,
                    "--source-path", str(candidate), "--error-path", str(feedback),
                    "--output-dir", str(round_dir)]
         round_started = monotonic()
@@ -718,6 +747,8 @@ async def review_python_source(
     auto_apply: bool | None = None,
     test_paths: list[str] | None = None,
     provider: str | None = None,
+    allow_compile_only: bool = False,
+    instruction: str | None = None,
 ) -> dict:
     """Self-fixing source review app (스스로 고치는 소스 리뷰 앱).
 
@@ -732,6 +763,7 @@ async def review_python_source(
       and more tests pass; otherwise restore the original automatically.
     - Feedback rounds: if tests still fail, the failing tests are sent back to the same AI and the
       review runs again (config.MULTI_PERSONA_AUTO_APPLY_MAX_ROUNDS). Git commit is left to a human.
+    - instruction: optional explicit modification requirements/constraints passed to the review AI.
     """
     source = _project_path(source_path, "source_path")
     if job_id is not None:
@@ -743,6 +775,19 @@ async def review_python_source(
     # 2026-11-10: 자동 적용 설정. 호출 인자가 없으면 config 기본값을 따른다.
     apply_changes = project_config.MULTI_PERSONA_REVIEW_AUTO_APPLY if auto_apply is None else bool(auto_apply)
     checked_tests = _validate_test_paths(test_paths)
+    # 2026-11-22 (LuckyBoys 선택 '제안만 남김'): test_paths가 없으면 '문법 컴파일'만으로는 동작이 바뀌었는지
+    # 알 수 없어 원본을 덮어쓸 위험이 있다(원본 보존 지침). 이때는 자동 적용만 끄고 리뷰·제안 파일은 그대로 만든다.
+    # 꺼진 이유는 plan → request.json → result.json 의 auto_apply_skipped_reason 으로 그대로 전달된다.
+    # test_paths가 있으면 스스로 고치는 흐름(적용→검증→되돌림→재시도)은 예전과 같다.
+    auto_apply_skipped_reason = None
+    if apply_changes and not checked_tests:
+        # 목적: 호출자가 allow_compile_only=True를 명시한 경우에만 test_paths 없이 문법 컴파일 기반 자동 적용을 허용한다.
+        # 이유: 기본값(False)에서는 2026-11-22 원본 보호 계약을 유지하고, 단위 테스트가 없는 독립 스크립트도 선택적으로 자가 수정할 수 있게 한다.
+        # 주의점: allow_compile_only=True여도 apply_with_rollback의 SHA256 검증·백업·문법 오류 시 롤백은 그대로 동작한다.
+        if not allow_compile_only:
+            apply_changes = False
+            auto_apply_skipped_reason = ("test_paths 없음 → 원본 보호를 위해 자동 적용을 건너뛰고 제안(proposed.py)만 남김. "
+                                         "자동 수정하려면 test_paths(tests/ 또는 harness/tests/) 또는 allow_compile_only=True를 넘기세요")
     # 2026-11-10: 리뷰 LLM 선택(gemini / ollama ...). 같은 출력 계약이라 검증·자동 적용은 공통이다.
     provider_name, review_cli, provider_args = _review_cli(provider)
     if not review_cli.is_file():
@@ -772,9 +817,13 @@ async def review_python_source(
         error_relative = str(errors.relative_to(PROJECT_ROOT))
         review_command.extend(["--error-path", str(errors)])
     identifier = uuid4().hex
+    job_dir = _job_files(identifier)[0].parent
+    cleaned_instruction = _normalize_instruction(instruction)
+    if cleaned_instruction is not None and "--provider" in provider_args:
+        review_command.extend(["--instruction-path", str(job_dir / "instruction.txt")])
     # 2026-11-02: 리뷰 보고서·제안 소스를 job 전용 폴더에 써서 동시 리뷰가 서로 덮어쓰지 않게 한다.
     # (기존: 원본 옆 <stem>.review.md / <stem>.proposed.py 고정 이름)
-    review_command.extend(["--output-dir", str(_job_files(identifier)[0].parent)])
+    review_command.extend(["--output-dir", str(job_dir)])
     # The supervisor has ten seconds to persist results after its CLI reaches its own limit.
     unit, command = _systemd_command(
         ["-m", "harness.mcp.tools.multi_persona_tools", "--worker", identifier],
@@ -785,7 +834,10 @@ async def review_python_source(
             "command": command, "review_command": review_command,
             "timeout_seconds": timeout, "tests_executed": False,
             "auto_apply": apply_changes, "test_paths": checked_tests,
-            "provider": provider_name}
+            "auto_apply_skipped_reason": auto_apply_skipped_reason,
+            "allow_compile_only": bool(allow_compile_only),
+            "provider": provider_name,
+            "instruction": cleaned_instruction}
     if dry_run:
         return plan
     request_path, result_path = _job_files(identifier)
@@ -847,20 +899,32 @@ def _run_review_job(job_id: str) -> None:
         if env_problem:
             raise _EnvironmentNotReady(env_problem)
         # 2026-11-21 실패 테스트 집중: 원본에서 이미 실패하는 테스트를 1라운드부터 알려 준다(사용자 로그는 그 뒤에 붙음).
-        focus_started = monotonic()
         focus = _write_focus_feedback(request_path.parent, request, user_log, timeout - (monotonic() - started))
-        # focus 테스트에 쓴 시간(초, 정수로 내림)만큼만 리뷰 CLI 한도에서 뺀다(테스트를 안 돌렸으면 예전 한도 그대로).
-        focus_seconds = int(monotonic() - focus_started)
         result["focus_path"] = str(focus.relative_to(PROJECT_ROOT)) if focus is not None else None
         if focus is not None:
             command.extend(["--error-path", str(focus)])
         elif user_log is not None:
             command.extend(["--error-path", str(user_log)])
+        # 2026-12-08: 사용자 수정 지시사항이 있으면 job 폴더에 instruction.txt(0600)로 저장해 CLI에 전달한다.
+        if request.get("instruction") and "--provider" in provider_args:
+            instruction_file = request_path.parent / "instruction.txt"
+            instruction_file.write_text(_mask_secrets(str(request["instruction"])), encoding="utf-8")
+            instruction_file.chmod(0o600)
+            command.extend(["--instruction-path", str(instruction_file)])
         # 2026-11-02: 제안 파일 충돌 방지 — 이 job 폴더에만 보고서·제안 소스를 쓴다.
         command.extend(["--output-dir", str(request_path.parent)])
+        # 목적: 사전 점검(preflight) 및 포커스 테스트 등 CLI 실행 직전까지 소모된 총 시간을
+        #       리뷰 CLI 실행 제한시간에서 차감하고, 상한 초과 시에도 최소 1초의 실행 시간을 보장한다.
+        # 이유: 사전 점검에 긴 시간(예: 100초 이상)이 소요되었음에도 CLI 한도(600초)가 그대로 유지되어
+        #       전체 작업 한도를 초과하던 결함(test_preflight_time_is_deducted_from_cli_timeout 및
+        #       test_preflight_exceeding_timeout_leaves_minimum_one_second 실패)을 해결함.
+        # 주의점: monotonic() - started 를 정수 내림 처리하여 차감하며, 남은 시간이 0 이하라도
+        #       CLI timeout 은 최소 1초(max(1, ...))를 유지해야 한다.
+        elapsed_before_cli = int(monotonic() - started)
+        cli_timeout = max(1, timeout - elapsed_before_cli)
         completed = subprocess.run(command, cwd=str(PROJECT_ROOT),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   timeout=max(1, timeout - focus_seconds), check=False)
+                                   timeout=cli_timeout, check=False)
         output, errors, returncode = completed.stdout, completed.stderr, completed.returncode
     except subprocess.TimeoutExpired as error:
         # subprocess.run kills/reaps its child; captured partial output remains available.
@@ -878,7 +942,6 @@ def _run_review_job(job_id: str) -> None:
     # 2026-11-21: 환경 점검 실패도 같은 칸(provider_fatal_error)으로 보고한다.
     provider_fatal = _provider_fatal(text + "\n" + stderr) or environment_problem
     source = _project_path(request["source_path"], "source_path")
-    unchanged = source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == request["source_sha256"]
     report = request_path.parent.parent / ("review_" + job_id + ".txt")
     report.write_text(text + stderr, encoding="utf-8")
     report.chmod(0o600)
@@ -912,6 +975,11 @@ def _run_review_job(job_id: str) -> None:
     # 2026-11-14: 재시도 라운드에서 치명적 공급자 오류로 멈췄으면 그 이유도 결과 맨 위 항목으로 올린다.
     if provider_fatal is None and rounds and isinstance(rounds[-1], dict):
         provider_fatal = rounds[-1].get("provider_fatal_error")
+    # 목적: 자동 적용(_auto_apply) 및 피드백 라운드가 반영된 후 최종 디스크 원본 파일의 변경 여부를 판정한다.
+    # 이유: 이전에는 auto_apply 호출 전에 unchanged를 계산하여, 제안이 실제 적용되어 원본 파일이
+    #       바뀌었음에도 항상 True(변경 없음)로 잘못 보고되던 버그(test_applied_proposal_reports_source_changed 실패)를 수정함.
+    # 주의점: 원본 파일 존재 여부와 제출 당시 SHA256 해시값과의 일치 여부를 정확히 비교한다.
+    unchanged = source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == request["source_sha256"]
     limit = request["output_limit"]
     result.update(state="timed_out" if timed_out else ("completed" if success else "failed"),
                   provider_fatal_error=provider_fatal,
