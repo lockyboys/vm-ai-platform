@@ -48,9 +48,7 @@ ADMIN_TOOL_NAMES = frozenset(
         "mariadb_ddl_execute",
         "mongodb_delete_document",
         "mongodb_backup_delete",
-        "mongodb_delete_backup",  # mongodb_backup_delete와 같은 기능의 별칭이라 같이 묶는다.
         "git_commit",
-        "git_stage_delete",
     }
 )
 
@@ -179,5 +177,10 @@ def admin_scope_required(tool_function: F) -> F:
         wrapper.__signature__ = inspect.signature(tool_function, eval_str=True)  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001
         LOGGER.warning("도구 %s 의 시그니처를 미리 해석하지 못했습니다. 기본 시그니처를 사용합니다.", tool_name)
+
+    # 등록 경로(tool_registry 또는 sps_harness_server의 globals 치환) 어디를 거치든
+    # 가드가 적용된 사실을 함수 자체에 표시해 둔다. tests/test_admin_scope_guard.py가
+    # 이 표시를 대조해 가드 누락을 잡아내므로, 표시 누락은 곧 가드 누락과 같게 취급된다.
+    setattr(wrapper, "_sps_admin_scope_wrapped", True)
 
     return wrapper  # type: ignore[return-value]
