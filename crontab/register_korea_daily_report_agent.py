@@ -42,8 +42,9 @@ TZ_LINE = "CRON_TZ=Asia/Seoul"
 # 로그는 에이전트의 상태 폴더 아래에 둔다. 폴더는 에이전트가 직접 만들지만 cron 이
 # 먼저 돌 수도 있어 이 스크립트가 미리 만들어 둔다.
 LOG_DIR = ROOT / "logs" / "korea_daily_report_agent"
+# 2026-12-09 LuckyBoys 요청: 폴더명 오타 stack_agent → stock_agent 로 변경(경로만 교체).
 ENTRY = (f"0 7 * * * cd {ROOT} && {ROOT}/venv/bin/python "
-         f"{ROOT}/stack_agent/korea_daily_report_agent.py "
+         f"{ROOT}/stock_agent/korea_daily_report_agent.py "
          f">> {LOG_DIR}/cron.log 2>&1 {MARK}")
 
 
