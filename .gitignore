@@ -160,3 +160,15 @@ harness/mcp/sps_harness_server[0-9].py
 
 # 폐기된 일회성 /sse·/mcp 라우팅 패치 스크립트(재실행 시 옛 코드 재주입 위험, 2026-10-25 사용자 확인)
 /patch_harness.py
+
+# ============================================
+# 작업 중 생긴 임시 파일·사본·미디어 산출물 (2026-12-12 사용자 확인)
+# ============================================
+/bash
+/list.txt
+/test99.py
+haness/
+video/*.mp4
+video/list.txt
+FastAPI/LangGraph/LangGraph_MariaDB_Memory_Agent[0-9].py
+FastAPI/LangGraph/gemini/openapi-spec[0-9].yaml
