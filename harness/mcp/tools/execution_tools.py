@@ -20,6 +20,8 @@ from harness.mcp.tools.command_approval import approval_matches, command_names, 
 PROJECT_ROOT = Path("/data/vm_project").resolve()
 # 실행 허용 폴더. 이 목록의 하위가 아닌 경로는 _resolve_source_path() 가 거부한다.
 # 2026-12-07 LuckyBoys 승인으로 stack_agent 를 추가했다(global_stock_agent.py 직접 실행용).
+# 2026-12-09 LuckyBoys 요청으로 폴더명 오타를 고쳐 stack_agent → stock_agent 로 바꿨다.
+#   하네스 MCP 서버를 재시작해야 이 목록 변경이 반영된다.
 # 폴더 단위 허용 목록이며 프로젝트 전체를 열지 않는다. 목록을 늘릴 때는 그 폴더에 부작용
 # (텔레그램 발송·서비스 재시작·시크릿 교체·DB 쓰기)이 있는 스크립트가 없는지 먼저 확인할 것.
 EXECUTION_ROOT = (PROJECT_ROOT / "FastAPI" / "LangGraph").resolve()
@@ -29,7 +31,7 @@ EXECUTION_ROOT = (PROJECT_ROOT / "FastAPI" / "LangGraph").resolve()
 #   발송 부작용은 dry_run=False + execute_confirmed=True 를 사용자 승인 뒤에만 쓰는 호출 규칙이 막는다.
 EXECUTION_ROOTS = (
     EXECUTION_ROOT,
-    (PROJECT_ROOT / "stack_agent").resolve(),
+    (PROJECT_ROOT / "stock_agent").resolve(),
     (PROJECT_ROOT / "crontab").resolve(),
     (PROJECT_ROOT / "crawler").resolve(),
 )
@@ -54,7 +56,7 @@ def _resolve_source_path(path: str) -> Path:
         raise ValueError("Only Python source files are allowed.")
     # 허용 폴더 중 어느 하나의 하위여야 한다. 상위 경로 전체를 대조하므로 깊은 하위도 허용된다.
     if not any(root in candidate.parents for root in EXECUTION_ROOTS):
-        raise ValueError("Execution is limited to FastAPI/LangGraph or stack_agent sources.")
+        raise ValueError("Execution is limited to FastAPI/LangGraph, stock_agent, crontab or crawler sources.")
     if not candidate.is_file():
         raise FileNotFoundError(f"Source file not found: {path}")
     return candidate

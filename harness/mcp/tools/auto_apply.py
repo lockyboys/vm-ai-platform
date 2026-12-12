@@ -261,7 +261,12 @@ def apply_with_rollback(source: Path, proposed: Path, backup_dir: Path, expected
         if baseline is not None:
             state["tests_passed_before"] = len(baseline[0])
     try:
-        source.write_bytes(proposed.read_bytes())
+        proposed_bytes = proposed.read_bytes()
+        if original_bytes.endswith((b"\n", b"\r\n")) and not proposed_bytes.endswith((b"\n", b"\r\n")):
+            newline = b"\r\n" if original_bytes.endswith(b"\r\n") else b"\n"
+            proposed_bytes += newline
+
+        source.write_bytes(proposed_bytes)
         # 파일(.pyc)을 만들지 않고 문법만 확인한다.
         compile(source.read_text(encoding="utf-8"), str(source), "exec")
         # ⚠ test_paths가 비어 있으면 여기서 끝난다 = 문법만 맞으면 제안이 원본에 남는다.
@@ -283,7 +288,7 @@ def apply_with_rollback(source: Path, proposed: Path, backup_dir: Path, expected
                 if newly_failed:
                     # 2026-11-21: 퇴행이 있으면 바뀐 함수·클래스를 하나씩 원본으로 되돌려 본다(판정 기준은 아래 그대로).
                     salvage = _salvage_by_function_revert(
-                        root, source, original_bytes.decode("utf-8"), proposed.read_text(encoding="utf-8"),
+                        root, source, original_bytes.decode("utf-8"), proposed_bytes.decode("utf-8"),
                         test_paths, deadline, backup_dir, baseline, after)
                     if salvage is not None:
                         _final, after, reverted = salvage
