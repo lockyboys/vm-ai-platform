@@ -1,3 +1,20 @@
+# =============================================================================
+# File Name   : stock_agent/register_korea_score_object_agent.py
+# Purpose     : MongoDB 컬렉션 Object 를 SPS Repository 에 등록하는 LangGraph 에이전트(한국 채점 보고서용)
+# Author      : PARK HEAKYU
+# Created     : 2026-12-07
+# Description : sp_object·sp_entity·sp_attribute·sp_object_lifecycle·sp_execution_history 를 등록해
+#               korea_daily_report_agent 의 3중 저장(FK fk_sp_object_execution_attempt_object)을 가능하게 한다.
+#               register_stock_orchestrator_object_agent.py 가 이 모듈의 노드 함수를 재사용한다.
+# =============================================================================
+# CHANGE HISTORY
+# =============================================================================
+# 20261207 | CLAUDE | 최초 작성
+# 20261208 | CLAUDE | LangGraph 에이전트로 전환, 파일명 register_korea_score_object.py → *_agent.py
+# 20261213 | CLAUDE | 주석 현행화. ★ 노드 함수는 실행 시점에 전역 상수(COLLECTION_NAME·OBJECT_CODE·
+#                     OBJECT_NAME·OBJECT_DESCRIPTION·PROGRAM_ID·ATTRIBUTES)를 읽어야 한다. 이 값을
+#                     함수 안에 하드코딩하면 register_stock_orchestrator_object_agent 가 다른 컬렉션을 등록하지 못한다.
+# =============================================================================
 """
 File Story: 한국 20종목 일일 채점 보고서(MongoDB 컬렉션 stock_korea_daily_score)의
             Object 를 SPS Repository 에 등록하는 LangGraph 에이전트.
@@ -109,6 +126,34 @@ ATTRIBUTES = [
      "발송 성공 시에만 채운다. 중복 발송 방지 판정에 쓴다."),
     ("sent_at_kst", "발송 완료 시각(KST)", "bson:string", 32, "Y", "N",
      "발송 성공 시에만 채운다."),
+    # --- 선정 근거 누적과 사후 검증 (2026-12-14 추가) -----------------------
+    # Google Research harness2 의 EXPERIENCE 양식에서 가져온 칸들이다.
+    # evidence(왜 믿는지)는 results 안에 항목별 출처까지 이미 있으므로 추가하지 않는다.
+    # 빠져 있던 것은 "다음에 언제 꺼내 쓸지"와 "맞았는지 어떻게 확인할지" 두 가지뿐이다.
+    # 모두 nullable: 현재 채점 에이전트는 이 값을 만들지 않으며, 사람 또는 AI 가 선정 시
+    # cue·lesson·confidence 를, 사후에 verdict·observed 를 채운다.
+    ("cue_text", "cue 언제 꺼내 쓸지", "bson:string", 500, "Y", "N",
+     "이 채점 결과를 다음에 어떤 장세에서 찾아 쓸지 적는 검색 키. "
+     "예: 환율 1450원 상향 돌파 + 거래대금 급감. harness2 INDEX.md 의 cue 와 같은 역할."),
+    ("lesson_text", "lesson 무엇을 할지", "bson:string", 500, "Y", "N",
+     "그 장세에서 취할 조치. 예: 추세추종 점수에서 수출주 가중 하향."),
+    ("confidence_code", "confidence 어디까지 믿을지", "bson:string", 20, "Y", "N",
+     "HIGH, MEDIUM, LOW 중 하나. 사후 관측이 쌓이면 상향·하향한다. "
+     "pass_line 이나 총점과 다르다. 점수는 종목 평가이고 이 값은 판단 자체의 신뢰 수준이다."),
+    ("verdict_json", "사후 판정과 그 근거", "bson:any", None, "Y", "N",
+     "채점이 실제로 유효했는지를 20거래일·60거래일 두 시점에서 판정하고 그 근거를 함께 담는다. "
+     "판정 규칙(2026-12-14 확정): 대상은 그날 pass_line 이상 후보군의 평균 수익률, "
+     "벤치마크는 같은 기간 KODEX200 수익률, 초과수익률 +3%p 이상이면 HELPED, "
+     "-3%p 이하면 HURT, 그 사이는 NEUTRAL(잡음 구간)이다. "
+     "구조: {rule: {benchmark, threshold_pp, target, pass_line}, "
+     "d20: {observed_dt, cohort_return_pct, benchmark_return_pct, excess_pp, verdict, cohort}, "
+     "d60: {같은 형식}}. "
+     "판정값만 두지 않고 후보군 수익률·벤치마크·초과분·대상 종목코드를 함께 남긴다. "
+     "근거 없는 판정은 신뢰하지 않는다는 운영 원칙에 따른 것이다. "
+     "채점 시점에는 비어 있고 별도 관측 에이전트가 해당 거래일이 지난 뒤 채운다. "
+     "이 필드가 생기기 전에는 70점 통과 종목이 실제로 올랐는지 집계할 수단이 전혀 없었다. "
+     "표본 1건으로는 점수 체계의 타당성을 증명할 수 없으며 최소 30건 이상 누적이 필요하다. "
+     "20거래일 수익률은 시장 전체 변동과 업종 쏠림에 크게 좌우된다는 한계가 있다."),
     # --- sp_object_execution_link 와 대조하기 위한 키 3개 (사용자 지침) ---
     ("mongodb_database_id", "MongoDB Database Object ID", "bson:string", 99, "N", "N",
      "sp_object_execution_link.mongodb_database_id 와 같은 값. MDB Object 의 object_id."),

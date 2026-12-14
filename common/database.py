@@ -432,6 +432,11 @@ class MariaMongoWriteService:
         self.mongodb_database = mongodb_database
         self._active = False
         self._inserted_mongodb_documents: list[tuple[str, dict[str, Any]]] = []
+        # 수정 보상용 기록. (컬렉션명, 대상 필터, 되돌릴 원본 값, 지워야 할 키 목록)
+        # 삽입은 삭제로 보상하지만 수정은 원본 값을 되돌려야 하므로 기록 형태가 다르다.
+        self._updated_mongodb_documents: list[
+            tuple[str, dict[str, Any], dict[str, Any], list[str]]
+        ] = []
 
     def __enter__(self) -> "MariaMongoWriteService":
         self.mariadb_database.begin()
@@ -487,7 +492,89 @@ class MariaMongoWriteService:
         self._inserted_mongodb_documents.append((collection_name, delete_filter))
         return inserted_id
 
+    def update_mongodb_document(
+        self,
+        *,
+        collection_name: str,
+        filter_document: Mapping[str, Any],
+        set_fields: Mapping[str, Any],
+        expected_matched_count: int | None = 1,
+    ) -> int:
+        """이미 저장된 MongoDB 문서의 일부 필드를 수정하고 실패 시 원본으로 되돌린다.
+
+        용도
+            채점·선정처럼 먼저 저장된 문서에, 일정 기간이 지난 뒤 사후 관측 결과를
+            덧붙여야 하는 경우에 쓴다. 예: stock_korea_daily_score 의 verdict_json.
+            insert_mongodb_document 는 새 문서만 만들 수 있어 이 경로가 필요하다.
+
+        보상 설계
+            수정 직전 원본을 find_one 으로 읽어 두고, 바꾸려는 키 중 원본에 없던 키는
+            따로 모아 둔다. MariaDB 가 실패해 롤백되면 _compensate_mongodb 가
+            원본 값을 다시 써 넣고 새로 생긴 키는 지워 수정 이전 상태로 되돌린다.
+            문서 전체를 교체하지 않고 건드린 키만 되돌리므로, 같은 문서의 다른 필드는
+            보존된다.
+
+        인자
+            collection_name       : 대상 컬렉션
+            filter_document       : 수정 대상을 고르는 필터. 1건을 특정해야 한다.
+            set_fields            : $set 으로 넣을 필드. 비어 있으면 거부한다.
+            expected_matched_count: 기대 일치 건수. 기본 1. None 이면 검사하지 않는다.
+
+        반환
+            실제 일치한 문서 수(matched_count).
+
+        예외
+            RuntimeError : 활성 컨텍스트가 아니거나 기대 건수와 다를 때
+            ValueError   : set_fields 가 비었을 때
+        """
+        self._require_active()
+        if not set_fields:
+            raise ValueError("set_fields must not be empty.")
+
+        # 1) 수정 전 원본을 확보한다. 없으면 되돌릴 근거가 없으므로 진행하지 않는다.
+        original = self.mongodb_database.find_one(collection_name, filter_document)
+        if original is None:
+            if expected_matched_count in (None, 0):
+                return 0
+            raise RuntimeError(
+                f"MongoDB document not found for update: collection={collection_name}"
+            )
+
+        # 2) 되돌릴 값과 지울 키를 가른다. 원본에 없던 키는 복원 시 삭제해야 한다.
+        restore_values = {key: original[key] for key in set_fields if key in original}
+        added_keys = [key for key in set_fields if key not in original]
+        restore_filter = {"_id": original["_id"]}
+
+        # 3) 보상 기록을 먼저 남긴 뒤 수정한다(수정 후 예외가 나도 되돌릴 수 있도록).
+        self._updated_mongodb_documents.append(
+            (collection_name, restore_filter, restore_values, added_keys)
+        )
+        result = self.mongodb_database.update_one(
+            collection_name, filter_document, {"$set": dict(set_fields)}
+        )
+        matched_rows = int(result.matched_count)
+        if expected_matched_count is not None and matched_rows != expected_matched_count:
+            raise RuntimeError(
+                f"MongoDB matched document count mismatch: "
+                f"expected={expected_matched_count}, actual={matched_rows}"
+            )
+        return matched_rows
+
     def _compensate_mongodb(self) -> None:
+        # 수정분을 먼저 되돌린다. 삽입 후 수정한 문서라면 뒤이어 삭제되므로 순서가 안전하다.
+        for collection_name, restore_filter, restore_values, added_keys in reversed(
+            self._updated_mongodb_documents
+        ):
+            restore_document: dict[str, Any] = {}
+            if restore_values:
+                restore_document["$set"] = dict(restore_values)
+            if added_keys:
+                restore_document["$unset"] = {key: "" for key in added_keys}
+            if restore_document:
+                self.mongodb_database.update_one(
+                    collection_name, restore_filter, restore_document
+                )
+        self._updated_mongodb_documents.clear()
         for collection_name, delete_filter in reversed(self._inserted_mongodb_documents):
             self.mongodb_database.delete_one(collection_name, delete_filter)
         self._inserted_mongodb_documents.clear()
