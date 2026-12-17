@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from pathlib import Path
-from openai import OpenAI
+from .collector import INPUT_FLAGS
 
 from .settings import get_settings
 
@@ -45,8 +45,9 @@ def analyze_frames(state: dict) -> dict:
                 "ffmpeg",
                 "-nostdin",
                 "-loglevel", "error",
+                *INPUT_FLAGS,
                 "-i", state["video_path"],
-                "-vf", "fps=1/5,scale=768:-2",
+                "-vf", "select='isnan(prev_selected_t)+gte(t-prev_selected_t,5)',scale=768:-2", "-vsync", "vfr",
                 "-frames:v", str(settings["max_frames"]),
                 frame_pattern,
             ],
@@ -86,6 +87,7 @@ def analyze_frames(state: dict) -> dict:
                 },
             })
 
+        from openai import OpenAI
         with OpenAI(timeout=120, max_retries=1) as client:
 
             result = client.chat.completions.create(

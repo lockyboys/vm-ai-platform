@@ -8,11 +8,12 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from contextlib import nullcontext
 from filelock import FileLock
 from langgraph.graph import StateGraph, START, END
 from .state import VideoState
 from .settings import get_settings
-from .source import captions, media, pause
+from .source import captions, media, pause, prepare_media
 from .request import batch
 from .audio import analyze_audio
 from .vision import analyze_frames
@@ -51,11 +52,12 @@ def cached(root, name, fn):
     return value
 
 
-def one(graph_input, root):
+def one(graph_input, root, prepared=None, kind="youtube"):
     key = graph_input["video_id"]
     report = {
         "video_id": key,
-        "url": "https://www.youtube.com/watch?v=" + key,
+        "source_kind": kind,
+        "url": "https://www.youtube.com/watch?v=" + key if kind == "youtube" else None,
         "status": "failed",
         "scope": "none",
         "verification_status": "미확인",
@@ -88,7 +90,7 @@ def one(graph_input, root):
     def download(s):
         nonlocal stage
         stage = "media"
-        return media(key)
+        return prepared if prepared is not None else media(key)
 
     def audio(s):
         nonlocal stage
@@ -116,7 +118,7 @@ def one(graph_input, root):
 
         text = cached(root, "vision-" + s["video_hash"], inspect)
         report.update(
-            scope="captions_and_frames" if s["cues"] else "audio_and_frames",
+            scope="captions_and_frames" if s["cues"] else ("audio_and_frames" if s.get("transcript") else "frames_only"),
             vision_result=text,
         )
         return {"vision_result": text}
@@ -157,9 +159,9 @@ def one(graph_input, root):
         ("report", finish),
     ]:
         g.add_node(name, fn)
-    g.add_edge(START, "captions")
+    g.add_edge(START, "captions" if prepared is None else "media")
     g.add_conditional_edges("captions", lambda s: "media" if s["visual"] else "search")
-    g.add_conditional_edges("media", lambda s: "vision" if s["cues"] else "audio")
+    g.add_conditional_edges("media", lambda s: "vision" if s["cues"] or (prepared and not prepared["has_audio"]) else "audio")
     g.add_edge("audio", "vision")
     g.add_edge("vision", "search")
     g.add_edge("search", "report")
@@ -175,27 +177,30 @@ def one(graph_input, root):
         return report
 
 
-def execute_batch(plan, cleaned, external_api_consent):
+def execute_batch(plan, cleaned, external_api_consent, sources):
     """사전 검증을 마친 요청만 순차 실행한다."""
     ids = plan["ids"]
     visual = plan["visual"]
     results = []
     for i, key in enumerate(ids):
-        if i:
+        kind = plan["kinds"][i]
+        if i and kind != "upload":
             pause()
         root = store_root() / key
         try:
             root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with FileLock(str(root / "job.lock"), timeout=30):
+            context = nullcontext() if kind == "youtube" else prepare_media(sources[key])
+            with FileLock(str(root / "job.lock"), timeout=30), context as prepared:
                 results.append(
                     one(
                         {
                             "video_id": key,
-                            "visual": visual,
+                            "visual": visual or prepared is not None,
+                            "cues": [],
                             "external_api_consent": external_api_consent,
                             "queries": cleaned.get(key, []),
                         },
-                        root,
+                        root, prepared, kind,
                     )
                 )
         except Exception as exc:
@@ -203,7 +208,7 @@ def execute_batch(plan, cleaned, external_api_consent):
                 {
                     "video_id": key,
                     "status": "failed",
-                    "failed_stage": "checkpoint",
+                    "failed_stage": "media" if kind != "youtube" else "checkpoint",
                     "error": type(exc).__name__,
                 }
             )

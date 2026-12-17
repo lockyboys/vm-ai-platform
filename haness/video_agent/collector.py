@@ -12,6 +12,11 @@ from common.common_function import (
 )
 
 from .settings import get_settings
+from .request import SUFFIXES
+
+# 플레이리스트·외부 네트워크를 여는 입력 포맷은 허용하지 않는다.
+INPUT_FLAGS = ["-protocol_whitelist", "file", "-format_whitelist",
+               "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,mxf,rm"]
 
 
 def collect_video(state: dict) -> dict:
@@ -47,9 +52,7 @@ def collect_video(state: dict) -> dict:
     if not path.is_file():
         raise FileNotFoundError("영상 파일이 없습니다.")
 
-    if path.suffix.lower() not in {
-        ".mp4", ".mov", ".webm", ".mkv"
-    }:
+    if path.suffix.lower() not in SUFFIXES:
         raise ValueError("지원하지 않는 영상 형식입니다.")
 
     size = path.stat().st_size

@@ -5,9 +5,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from .request import video_id
+from contextlib import contextmanager
+from http.client import HTTPSConnection
+import json
+import socket
+from urllib.parse import urlsplit
+from .request import public_ip, identify
 import requests
-from youtube_transcript_api import YouTubeTranscriptApi
 from .settings import get_settings
 from .collector import collect_video
 
@@ -19,6 +23,7 @@ class Session(requests.Session):
 
 
 def captions(key):
+    from youtube_transcript_api import YouTubeTranscriptApi
     # 시간 정보를 보존해 원본의 해당 구간을 다시 열 수 있게 한다.
     with Session() as client:
         data = YouTubeTranscriptApi(http_client=client).fetch(
@@ -77,3 +82,84 @@ def media(key):
             collect_video({"video_path": str(file)})
             file.rename(dest)
     return collect_video({"video_path": str(dest)})
+
+
+def public_address(host):
+    """모든 DNS 응답을 검증하고 실제 연결에 사용할 숫자 주소를 고정한다."""
+    records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    addresses = [public_ip(record[4][0]) for record in records]
+    if not addresses:
+        raise ValueError("호스트 주소 없음")
+    return addresses[0]
+
+
+class PublicHTTPS(HTTPSConnection):
+    def connect(self):
+        # 검증한 IP로만 연결하면서 TLS 인증서와 SNI는 원래 호스트를 사용한다.
+        address = public_address(self.host)
+        raw = socket.create_connection((address, 443), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            raise
+
+
+def download_direct(url, dest, limit, timeout):
+    """인증 정보나 리디렉션을 전달하지 않고 파일 크기와 시간을 제한한다."""
+    parsed = urlsplit(url)
+    deadline = time.monotonic() + timeout
+    conn = PublicHTTPS(parsed.hostname, timeout=min(timeout, 20))
+    try:
+        path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+        conn.request("GET", path)
+        with conn.getresponse() as response:
+            if response.status != 200 or int(response.getheader("Content-Length", "0")) > limit:
+                raise ValueError("다운로드 거절 또는 용량 초과")
+            size = 0
+            with dest.open("xb") as out:
+                while chunk := response.read1(65536):
+                    size += len(chunk)
+                    if size > limit or time.monotonic() > deadline:
+                        raise ValueError("파일 크기 또는 시간 초과")
+                    out.write(chunk)
+    finally:
+        conn.close()
+
+
+def probe_video(path):
+    """정지 표지 이미지를 제외한 영상 스트림과 음성 유무를 확인한다."""
+    from .collector import INPUT_FLAGS
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", *INPUT_FLAGS, "-show_entries",
+         "stream=codec_type:stream_disposition=attached_pic", "-of", "json", str(path)],
+        capture_output=True, check=True, timeout=30)
+    streams = json.loads(result.stdout)["streams"]
+    if not any(s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+               for s in streams):
+        raise ValueError("영상 스트림 없음")
+    return any(s.get("codec_type") == "audio" for s in streams)
+
+
+@contextmanager
+def prepare_media(value):
+    """외부 파일은 분석이 끝나면 삭제한다. 업로드 원본은 그대로 보존한다."""
+    _, kind = identify(value)
+    settings = get_settings()
+    base = Path(settings["base_dir"]).resolve()
+    root = base / "uploads"
+    if root.is_symlink():
+        raise ValueError("업로드 폴더 링크 불허")
+    if kind == "https":
+        root.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        if kind == "https":
+            path = Path(work) / ("video" + Path(urlsplit(value).path).suffix.lower())
+            download_direct(value, path, settings["max_file_bytes"], settings["timeout_seconds"])
+        elif kind == "upload":
+            path = base / value
+        else:
+            raise ValueError("일반 영상만 지원")
+        video = collect_video({"video_path": str(path)})
+        video["has_audio"] = probe_video(video["video_path"])
+        yield video

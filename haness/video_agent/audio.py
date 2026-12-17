@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from pathlib import Path
-from openai import OpenAI
+from .collector import INPUT_FLAGS
 
 from .settings import get_settings
 
@@ -42,6 +42,7 @@ def analyze_audio(state: dict) -> dict:
                 "ffmpeg",
                 "-nostdin",
                 "-loglevel", "error",
+                *INPUT_FLAGS,
                 "-i", state["video_path"],
                 "-vn",
                 "-ac", "1",
@@ -57,6 +58,7 @@ def analyze_audio(state: dict) -> dict:
             raise ValueError("음성 API 파일 크기 제한 초과")
 
         # OpenAI SDK가 기존 환경변수의 API KEY를 사용한다.
+        from openai import OpenAI
         with OpenAI(timeout=120, max_retries=1) as client:
             with audio_path.open("rb") as audio_file:
                 result = client.audio.transcriptions.create(

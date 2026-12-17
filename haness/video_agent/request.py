@@ -1,4 +1,7 @@
 """도구 등록과 dry-run은 분석 라이브러리와 서버 설정을 읽지 않는다."""
+import hashlib
+import ipaddress
+from pathlib import PurePosixPath
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -22,6 +25,43 @@ def video_id(url):
     return key
 
 
+# 실제 컨테이너와 영상 스트림은 다운로드 후 ffprobe로 재검사한다.
+SUFFIXES = set(".mp4 .mov .mkv .webm .avi .m4v .wmv .flv .ts .mts .m2ts .mpg .mpeg .3gp .ogv .vob .asf .mxf .m4s .3g2 .divx .f4v .rm .rmvb".split())
+
+
+def public_ip(value):
+    address = ipaddress.ip_address(value)
+    if not address.is_global or address.is_multicast or address.is_unspecified:
+        raise ValueError("공개 주소만 허용합니다.")
+    return str(address)
+
+
+def identify(value):
+    """서명된 URL과 업로드 파일명은 응답 및 캐시 경로에 직접 노출하지 않는다."""
+    if not isinstance(value, str) or not value or "\\" in value or any(ord(c) < 32 for c in value):
+        raise ValueError("영상 경로 오류")
+    u = urlsplit(value)
+    if u.hostname in ("youtube.com", "m.youtube.com", "www.youtube.com", "youtu.be"):
+        return video_id(value), "youtube"
+    if PurePosixPath(u.path).suffix.lower() not in SUFFIXES or u.fragment:
+        raise ValueError("지원되는 영상 파일 또는 HTTPS 직링크가 필요합니다.")
+    if value.startswith("uploads/") and ".." not in value.split("/") and not u.query:
+        kind = "upload"
+    elif (u.scheme == "https" and u.hostname and u.port in (443, None)
+          and u.username is None and "%" not in u.netloc and " " not in value):
+        try:
+            ipaddress.ip_address(u.hostname)
+        except ValueError:
+            if "." not in u.hostname or u.hostname.rstrip(".").endswith((".local", ".localhost")):
+                raise ValueError("공개 호스트만 허용합니다.")
+        else:
+            public_ip(u.hostname)
+        kind = "https"
+    else:
+        raise ValueError("uploads/ 하위 경로 또는 공개 HTTPS 영상 링크가 필요합니다.")
+    return kind + "-" + hashlib.sha256(value.encode()).hexdigest(), kind
+
+
 def batch(
     urls: list[str],
     dry_run: bool = True,
@@ -30,7 +70,7 @@ def batch(
     external_api_consent: bool = False,
     queries: dict[str, list[str]] | None = None,
 ) -> dict:
-    """유튜브 URL을 순차 분석한다. 기본은 계획만 반환한다. queries는 영상 ID별 공개 검색어다."""
+    """YouTube·uploads/ 하위 파일·공개 HTTPS 영상 직링크를 순차 분석한다. 일반 영상은 이용 권한과 외부 전송 동의가 필요하다. 기본 dry_run은 계획만 반환한다."""
     if not isinstance(urls, list) or not urls:
         raise ValueError("urls")
     if any(
@@ -38,7 +78,14 @@ def batch(
         for v in (dry_run, visual, media_authorized, external_api_consent)
     ):
         raise TypeError("boolean required")
-    ids = list(dict.fromkeys(video_id(url) for url in urls))
+    sources = {}
+    kinds = {}
+    for value in urls:
+        key, kind = identify(value)
+        sources.setdefault(key, value)
+        kinds[key] = kind
+    ids = list(sources)
+    needs_media = visual or any(kind != "youtube" for kind in kinds.values())
     if queries is None:
         queries = {}
     if not isinstance(queries, dict) or not set(queries) <= set(ids):
@@ -52,6 +99,7 @@ def batch(
         cleaned[key] = list(dict.fromkeys(q.strip() for q in qs))
     plan = {
         "ids": ids,
+        "kinds": list(kinds.values()),
         "duplicates": len(urls) - len(ids),
         "dry_run": dry_run,
         "visual": visual,
@@ -60,13 +108,13 @@ def batch(
     if dry_run:
         return plan
     if (
-        visual
+        needs_media
         and not media_authorized
-        or (visual or plan["search_count"])
+        or (needs_media or plan["search_count"])
         and not external_api_consent
     ):
         raise PermissionError("영상 이용 권한 및 외부 전송 동의 확인 필요")
 
     # 동의와 유효성 검사를 통과한 실제 분석 요청에 한해 그래프를 불러온다.
     from .graph import execute_batch
-    return execute_batch(plan, cleaned, external_api_consent)
+    return execute_batch(plan, cleaned, external_api_consent, sources)
