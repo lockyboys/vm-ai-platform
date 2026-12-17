@@ -706,82 +706,6 @@ class _CombinedMcpHttpApp:
 
         await self._streamable_app(scope, diagnostic_receive, diagnostic_send)
 
-    # 이 서버(mcp 1.28.1, v1 계열)가 실제로 말할 수 있는 MCP 프로토콜 리비전 목록이다.
-    # 2026-07-28 은 SDK v2 부터 지원되므로 여기에 넣으면 안 된다. 넣으면 거짓 광고가 되어
-    # 클라이언트가 신 프로토콜로 말을 걸고 이어지는 요청이 전부 깨진다.
-    LEGACY_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-
-    async def _maybe_answer_server_discover(self, scope, receive, send):
-        """MCP 2026-07-28 의 `server/discover` 요청이면 직접 응답한다(임시 폴백).
-
-        2026-07-28 리비전은 initialize 핸드셰이크를 없애고 server/discover 를 필수로 만들었다.
-        v1 계열 SDK 는 그 메서드를 몰라 400 을 돌려주고, 그 때문에 커넥터 신규 등록이 실패한다.
-        여기서 그 요청만 가로채 "이 서버가 실제로 말할 수 있는 구 버전 목록"을 돌려주면,
-        클라이언트가 구 리비전으로 내려와 기존 경로로 정상 접속한다.
-
-        반환값은 (처리했는가, 하위 앱에 넘길 receive) 튜플이다. 처리하지 않은 경우에는
-        읽어 버린 본문을 그대로 다시 흘려보내는 receive 를 돌려준다. 이것이 없으면
-        하위 MCP 앱이 빈 본문을 받게 되어 **현재 살아 있는 모든 연결이 끊긴다.**
-        """
-        messages: list[dict] = []
-        body = bytearray()
-        while True:
-            message = await receive()
-            messages.append(message)
-            if message.get("type") != "http.request":
-                break  # http.disconnect 등은 더 읽지 않는다.
-            body.extend(message.get("body", b""))
-            if not message.get("more_body", False):
-                break
-
-        async def replay_receive():
-            """읽어 둔 메시지를 순서대로 돌려주고, 소진되면 원래 receive 로 넘어간다."""
-            if messages:
-                return messages.pop(0)
-            return await receive()
-
-        try:
-            payload = json.loads(bytes(body))
-        except (ValueError, UnicodeDecodeError):
-            return False, replay_receive  # JSON 이 아니면 건드리지 않는다.
-        if not isinstance(payload, dict) or payload.get("method") != "server/discover":
-            return False, replay_receive  # 다른 메서드는 원래대로 하위 앱이 처리한다.
-
-        # MCP 2026-07-28 DiscoverResult 규격에 맞춰 응답한다.
-        # supportedVersions 에 2026-07-28 이 없으므로 클라이언트는 구 리비전을 골라 재시도한다.
-        result = {
-            "resultType": "complete",
-            "supportedVersions": list(self.LEGACY_PROTOCOL_VERSIONS),
-            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-            "ttlMs": 60000,
-            "cacheScope": "session",
-            "_meta": {
-                "io.modelcontextprotocol/serverInfo": {
-                    "name": "sps-harness",
-                    "version": "1.0",
-                }
-            },
-        }
-        answer = json.dumps(
-            {"jsonrpc": "2.0", "id": payload.get("id"), "result": result},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        await send({
-            "type": "http.response.start",
-            "status": 200,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(answer)).encode("latin1")),
-            ],
-        })
-        await send({"type": "http.response.body", "body": answer})
-        LOGGER.info(
-            "server/discover 폴백 응답을 보냈습니다. path=%s supported=%s",
-            scope.get("path", ""),
-            ",".join(self.LEGACY_PROTOCOL_VERSIONS),
-        )
-        return True, None
-
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
             await self._run_combined_lifespan(scope, receive, send)
@@ -807,16 +731,7 @@ class _CombinedMcpHttpApp:
                     await send({"type": "http.response.body", "body": resp.content})
                 return
 
-            # MCP 경로의 POST 만 검사한다. server/discover 면 여기서 직접 답하고,
-            # 아니면 읽어 둔 본문을 그대로 흘려보내는 receive 로 바꿔 하위 앱에 넘긴다.
-            if scope.get("method") == "POST" and (path == "/mcp" or path.startswith("/mcp/")):
-                handled, replay_receive = await self._maybe_answer_server_discover(
-                    scope, receive, send
-                )
-                if handled:
-                    return
-                receive = replay_receive
-
+            # 인증과 버전 협상을 각 SDK 앱에 맡겨 discovery 응답이 도구 조회를 막지 않게 한다.
             if path == "/sse" or path == "/messages" or path.startswith("/messages/"):
                 await self._sse_app(scope, receive, send)
                 return
