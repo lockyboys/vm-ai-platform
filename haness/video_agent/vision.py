@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from pathlib import Path
-from .collector import INPUT_FLAGS
+from .collector import input_flags
 
 from .settings import get_settings
 
@@ -45,7 +45,7 @@ def analyze_frames(state: dict) -> dict:
                 "ffmpeg",
                 "-nostdin",
                 "-loglevel", "error",
-                *INPUT_FLAGS,
+                *input_flags(state["video_path"]),
                 "-i", state["video_path"],
                 "-vf", "select='isnan(prev_selected_t)+gte(t-prev_selected_t,5)',scale=768:-2", "-vsync", "vfr",
                 "-frames:v", str(settings["max_frames"]),

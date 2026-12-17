@@ -19,6 +19,13 @@ INPUT_FLAGS = ["-protocol_whitelist", "file", "-format_whitelist",
                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,mxf,rm"]
 
 
+def input_flags(path):
+    """짧은 전송 스트림을 MPEG-PS로 오인하지 않도록 검사와 추출에 같은 형식을 쓴다."""
+    if Path(path).suffix.lower() in {".ts", ".mts", ".m2ts"}:
+        return [*INPUT_FLAGS, "-f", "mpegts"]
+    return list(INPUT_FLAGS)
+
+
 def collect_video(state: dict) -> dict:
     """
     입력 영상의 유효성을 검사한다.

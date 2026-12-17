@@ -129,9 +129,9 @@ def download_direct(url, dest, limit, timeout):
 
 def probe_video(path):
     """정지 표지 이미지를 제외한 영상 스트림과 음성 유무를 확인한다."""
-    from .collector import INPUT_FLAGS
+    from .collector import input_flags
     result = subprocess.run(
-        ["ffprobe", "-v", "error", *INPUT_FLAGS, "-show_entries",
+        ["ffprobe", "-v", "error", *input_flags(path), "-show_entries",
          "stream=codec_type:stream_disposition=attached_pic", "-of", "json", str(path)],
         capture_output=True, check=True, timeout=30)
     streams = json.loads(result.stdout)["streams"]

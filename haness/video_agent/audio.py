@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from pathlib import Path
-from .collector import INPUT_FLAGS
+from .collector import input_flags
 
 from .settings import get_settings
 
@@ -42,7 +42,7 @@ def analyze_audio(state: dict) -> dict:
                 "ffmpeg",
                 "-nostdin",
                 "-loglevel", "error",
-                *INPUT_FLAGS,
+                *input_flags(state["video_path"]),
                 "-i", state["video_path"],
                 "-vn",
                 "-ac", "1",
