@@ -1,3 +1,26 @@
+# =============================================================================
+# File Name   : stock_agent/korea_daily_report_agent.py
+# Purpose     : 한국 20종목 일일 채점 보고서 LangGraph 에이전트 — SPS 3중 저장 + 텔레그램 발송
+# Author      : PARK HEAKYU
+# Created     : 2026-12-07
+# Description : score_korea20_agent.main() 결과로 요약문을 만들어 MariaDB sp_execution_history +
+#               MongoDB stock_korea_daily_score + sp_object_execution_link 에 3중 저장한 뒤 텔레그램으로 보낸다.
+#               서버 crontab 으로 매일 실행(crontab/register_korea_daily_report_agent.py 가 관리).
+# =============================================================================
+# CHANGE HISTORY
+# =============================================================================
+# 20261207 | CLAUDE | korea_daily_report.py 최초 작성(사용자 승인 B2안), 3중 저장·텔레그램 발송
+# 20261208 | CLAUDE | LangGraph 그래프로 전환, 파일명 korea_daily_report_agent.py, crontab 07:00 등록
+# 20261209 | CLAUDE | 폴더명 오타 stack_agent → stock_agent (경로·import 만 변경)
+# 20261213 | CLAUDE | build_report 축약: 20종목 전체 근거(약 18,000자, 텔레그램 5조각)를 빼고 1개 메시지로.
+#                     전체 근거는 MongoDB results 에만 남긴다.
+# 20261213 | CLAUDE | save_triple·next_execution_history_id 가 collection·object_code·program_id 를 인자로 받음
+#                     (기본값 = 이 파일 상수, 기존 동작 동일). stock_orchestrator_agent 가 재사용.
+# 20261213 | CLAUDE | crontab 실행 시각 07:00 → 08:10 변경 준비(KRX 08:00 갱신). 실제 crontab 반영은 승인 대기.
+#                     주석 현행화.
+# 20261213 | CLAUDE | 사용자 요청: 국내 보유 종목 순이익 추이 조회(DART corpCode → fnlttSinglAcnt 당기순이익) 추가.
+#                     find_corp_code / parse_corp_code / net_income_row / fetch_net_income_trend. 오케스트레이터가 사용.
+# =============================================================================
 """한국 20종목 일일 채점 보고서 에이전트 — SPS 3중 저장 + 텔레그램 발송.
 
 왜 이 파일이 따로 있나
@@ -15,7 +38,8 @@
 
 처리 순서 (LangGraph 그래프 노드)
   score_stocks   : score_korea20_agent.main() 으로 20종목 채점 (DART + KIS, LLM 검색 없음)
-  format_report  : 사람이 읽는 요약문 생성. preview 면 여기서 END
+  format_report  : 사람이 읽는 요약문 생성(70점 이상 후보·상위 5종목·KRX 대조 개수·KIS 기준일, 1개 메시지 분량).
+                   preview 면 여기서 END
   save_triple    : SPS 3중 저장 — MariaDB sp_execution_history + MongoDB 문서
                    + sp_object_execution_link (MariaMongoWriteService 로 묶고,
                    세 저장이 모두 성공할 때만 MariaDB commit).
@@ -55,6 +79,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
@@ -100,8 +125,114 @@ def now_kst() -> datetime:
     return datetime.now(KST)
 
 
+# --- 보유 종목 조치 조건: DART 순이익 추이 (2026-12-13 사용자 요청) --------------------
+# 왜 여기 두나: 국내 종목 DART 조회는 한국 보고서 에이전트 소관이다. stock_orchestrator_agent 의
+#   보유 종목 조치 조건(iM금융지주 '다음 분기에도 순이익 감소가 이어지면 비중 축소 검토')이 불러 쓴다.
+# 경로: DART corpCode.xml(종목코드 → 고유번호, dart_corp_codes.fetch_corp_code_zip 재사용)
+#       → fnlttSinglAcnt.json(단일회사 주요계정, 연결 CFS)의 '당기순이익' 당기·전년 동기 누계.
+# 호출 함수는 score_korea20_agent.dart / number 를 그대로 쓴다(인증키를 예외 메시지에 넣지 않음).
+NET_INCOME_PREFIX = '당기순이익'
+# 최신 보고서부터 찾는 순서(보고서 코드, 표시 이름). 사업보고서는 직전 연도로 찾는다.
+NET_INCOME_REPORTS = (('11014', '3분기'), ('11012', '반기'), ('11013', '1분기'))
+CORP_CODE_CACHE = ROOT / 'logs' / 'korea_daily_report_agent' / 'corp_codes.json'
+
+
+def parse_corp_code(zip_bytes: bytes, stock_code: str) -> str | None:
+    """corpCode.xml ZIP 에서 종목코드의 고유번호(corp_code)를 찾는다. 없으면 None(추측하지 않는다)."""
+    import io
+    import zipfile
+    from xml.etree import ElementTree
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        root = ElementTree.fromstring(archive.read(archive.namelist()[0]))
+    for item in root.iter('list'):
+        if (item.findtext('stock_code') or '').strip() == stock_code:
+            return (item.findtext('corp_code') or '').strip() or None
+    return None
+
+
+def find_corp_code(stock_code: str) -> str | None:
+    """종목코드(6자리)의 DART 고유번호를 찾는다. 찾으면 캐시 파일에 남겨 다음 실행에서 재조회하지 않는다.
+
+    - 먼저 score_korea20_agent.TARGETS(이미 확인된 20종목)와 캐시 파일을 본다.
+    - 없으면 corpCode.xml ZIP 을 한 번 받아 찾는다. 키가 없거나 ZIP 이 아니면 None(미확인).
+    """
+    known = {code: corp for code, _name, corp, _fin in score_korea20_agent.TARGETS}
+    if stock_code in known:
+        return known[stock_code]
+    cache: dict = {}
+    if CORP_CODE_CACHE.exists():
+        try:
+            cache = json.loads(CORP_CODE_CACHE.read_text(encoding='utf-8'))
+        except ValueError:
+            cache = {}
+    if cache.get(stock_code):
+        return cache[stock_code]
+    key = os.getenv('DART_API_KEY', '')
+    if not key:
+        return None
+    from stock_agent import dart_corp_codes
+    payload = dart_corp_codes.fetch_corp_code_zip(key)
+    if not payload.startswith(b'PK'):
+        return None
+    corp = parse_corp_code(payload, stock_code)
+    if corp:
+        cache[stock_code] = corp
+        CORP_CODE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CORP_CODE_CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding='utf-8')
+    return corp
+
+
+def net_income_row(rows: list[dict] | None) -> tuple[float | None, float | None]:
+    """fnlttSinglAcnt 응답 list 에서 연결(CFS) 당기순이익의 (당기 누계, 전년 동기 누계)를 꺼낸다.
+
+    누계(add_amount)가 없으면 해당 기간 값(amount)을 쓴다. 못 찾으면 (None, None).
+    """
+    number = score_korea20_agent.number
+    for row in rows or []:
+        name = (row.get('account_nm') or '').replace(' ', '')
+        if row.get('fs_div', 'CFS') != 'CFS' or not name.startswith(NET_INCOME_PREFIX):
+            continue
+        this = number(row.get('thstrm_add_amount')) or number(row.get('thstrm_amount'))
+        prev = number(row.get('frmtrm_add_amount')) or number(row.get('frmtrm_amount'))
+        return this, prev
+    return None, None
+
+
+def fetch_net_income_trend(stock_code: str, year: int | None = None, reports: int = 2) -> dict:
+    """최근 보고서(최신순) reports 건의 연결 당기순이익 누계와 전년 동기 대비 증감률(%)을 돌려준다.
+
+    찾는 순서: 올해 3분기 → 반기 → 1분기 → 직전 연도 사업보고서. 값이 있는 보고서만 쓴다.
+    실패는 예외 대신 error 에 이유를 남긴다(호출한 쪽이 '미확인' 처리). 금액 단위는 원.
+    """
+    key = os.getenv('DART_API_KEY', '')
+    if not key:
+        return {'reports': [], 'error': 'DART 키 미설정'}
+    corp = find_corp_code(stock_code)
+    if not corp:
+        return {'reports': [], 'error': 'DART corp_code 미확인'}
+    year = year or now_kst().year
+    plan = [(year, code, label) for code, label in NET_INCOME_REPORTS] + [(year - 1, '11011', '사업')]
+    found: list[dict] = []
+    for bsns_year, code, label in plan:
+        data = score_korea20_agent.dart('fnlttSinglAcnt.json', dict(
+            crtfc_key=key, corp_code=corp, bsns_year=str(bsns_year), reprt_code=code, fs_div='CFS'))
+        this, prev = net_income_row(data.get('list'))
+        if this is None or not prev:
+            continue
+        found.append(dict(period=f'{bsns_year} {label}', this=this, prev=prev,
+                          yoy_pct=round((this - prev) / abs(prev) * 100, 2)))
+        if len(found) >= reports:
+            break
+    return {'reports': found, 'error': None if found else '당기순이익 자료 없음'}
+
+
 def build_report(results: list[dict], asof: str) -> str:
-    """사람이 읽는 요약문을 만든다. 하드 제외 미적용이라 '선정'이라 쓰지 않는다."""
+    """사람이 읽는 요약문을 만든다. 하드 제외 미적용이라 '선정'이라 쓰지 않는다.
+
+    2026-12-13 사용자 요청: 20종목 × 7항목 근거를 모두 싣던 본문(약 18,000자)이 텔레그램
+    5조각으로 나뉘어 발송됐다. 본문은 메시지 1개(CHUNK_LIMIT 이하)로 줄이고, 종목별 전체 근거는
+    MongoDB 문서의 results 필드에만 남긴다(저장 내용은 그대로라 근거는 사라지지 않는다).
+    """
     ordered = sorted(results, key=lambda r: (r['total'], r['price_bonus']), reverse=True)
     top = [r for r in ordered if r['total'] >= PASS_LINE]
 
@@ -126,25 +257,22 @@ def build_report(results: list[dict], asof: str) -> str:
         lines.append(f"- {row['name']} {row['total']}점")
 
     lines.append('')
-    # 저장되는 evidence와 동일한 값으로 전체 종목의 점수 근거를 표시한다.
-    lines.append('[전체 종목 · 항목별 채점 근거]')
+    # KRX 공식 Open API 종가 대조 결과는 종목별로 나열하지 않고 상태별 개수만 적는다.
+    counts: dict[str, int] = {}
     for row in ordered:
-        lines.append(f"{row['name']}({row['stock']}) · {row['total']}/100 · "
-                     f"가격 {row['price_bonus']}/5 · KIS {row['close']:,}원 "
-                     f"({row.get('price_date') or '거래일 미확인'})")
-        check = row.get('krx_check') or {}
-        krx_price = check.get('close')
-        price_text = f'{krx_price:,}원' if krx_price is not None else '미확인'
-        lines.append(f"KRX 일별매매정보 종가 {price_text} · 대조 {check.get('status', '미확인')}")
-        for item in row['evidence']:
-            lines.append(f"  {item['항목']} {item['점수']}/{item['만점']} · "
-                         f"{item['지표']} {item['값']} · 구간 {item['구간']} · "
-                         f"자료 {item['출처']}")
-        lines.append('')
+        status = (row.get('krx_check') or {}).get('status', '미확인')
+        counts[status] = counts.get(status, 0) + 1
+    lines.append('[KRX 종가 대조] ' + (' · '.join(f'{k} {v}' for k, v in counts.items())
+                                     if counts else '대상 없음'))
+    price_dates = sorted({r.get('price_date') for r in ordered if r.get('price_date')})
+    lines.append(f"KIS 일봉 기준일: {', '.join(price_dates) if price_dates else '미확인'}")
+    lines.append(f'종목별 항목 근거(지표·실측값·구간·출처)는 MongoDB {COLLECTION} 문서의 '
+                 'results 에 저장됩니다.')
+    lines.append('')
 
     lines.append('※ 하드 제외(계속기업·감사의견·FCF 3년·차환위험) 미적용. '
                  '70점 초과는 점수 상위 후보일 뿐 선정이 아닙니다.')
-    lines.append('※ 가치 점수의 비교 모집단은 KODEX200 상위 30종목(업종 중앙값 아님).')
+    lines.append('※ 가치 점수의 비교 모집단은 KRX 시가총액 상위 200종목(KOSPI200 근사, 업종 중앙값 아님).')
     lines.append('※ 금융지주 3종목은 지표 불일치로 수요·이익·재무를 미확인(0점) 처리했습니다.')
     lines.append('※ 리서치이며 수익 보장이 아닙니다. 주문 기능은 없습니다.')
     return '\n'.join(lines)
@@ -197,12 +325,15 @@ def registered_objects(repository: CommonDatabase, object_codes: tuple) -> dict:
     return found
 
 
-def next_execution_history_id(repository: CommonDatabase, history_class: dict) -> str:
+def next_execution_history_id(repository: CommonDatabase, history_class: dict,
+                              program_id: str = PROGRAM_ID) -> str:
     """실행 이력 ID 를 IdentifierCoordinator 로 발급한다.
 
     FastAPI/LangGraph/agent_memory.py 의 _next_execution_id 와 같은 절차다.
     이 값이 sp_execution_history.execution_history_id,
     sp_object_execution_link.object_attempt_id, MongoDB 문서의 _id 로 함께 쓰인다.
+    2026-12-13: stock_orchestrator_agent 가 재사용하도록 program_id 를 인자로 받는다
+    (기본값은 이 파일의 PROGRAM_ID 라 기존 동작은 그대로다).
     """
     column = repository.fetch_one(
         """SELECT character_maximum_length FROM information_schema.columns
@@ -215,7 +346,7 @@ def next_execution_history_id(repository: CommonDatabase, history_class: dict) -
     coordinator = IdentifierCoordinator(repository)
     request, prepared = coordinator.prepare_registered_object(
         object_metadata=history_class, created_by=ACTOR, updated_by=ACTOR,
-        client_ip=CLIENT_IP, program_id=PROGRAM_ID,
+        client_ip=CLIENT_IP, program_id=program_id,
     )
     coordinator.acquire(prepared)
     try:
@@ -234,7 +365,9 @@ def next_execution_history_id(repository: CommonDatabase, history_class: dict) -
         coordinator.release(prepared)
 
 
-def save_triple(document: dict) -> dict:
+def save_triple(document: dict, collection: str = COLLECTION,
+                object_code: str = OBJECT_CODE,
+                program_id: str = PROGRAM_ID) -> dict:
     """MariaDB 실행이력 + MongoDB 문서 + sp_object_execution_link 를 3중 저장한다.
 
     사용자 지침의 '실행 저장' 흐름이다.
@@ -243,6 +376,10 @@ def save_triple(document: dict) -> dict:
       8. 세 저장이 모두 성공하면 MariaDB commit
     실패하면 MariaDB rollback 과 MongoDB 보상 삭제가 일어난다(MariaMongoWriteService.__exit__).
     부분 성공은 보고하지 않는다.
+
+    2026-12-13: stock_orchestrator_agent 가 자기 컬렉션(stock_orchestrator_report)에 저장하도록
+    collection / object_code / program_id 를 인자로 받는다. 기본값은 이 파일의 상수라 기존 동작은 그대로다.
+    해당 object_code 가 sp_object 에 등록돼 있지 않으면 registered_objects 가 RuntimeError 로 멈춘다.
 
     문서에 넣는 키(사용자 지침):
       - sp_object_execution_link 의 mongodb_database_id / mongodb_collection_id /
@@ -257,16 +394,16 @@ def save_triple(document: dict) -> dict:
         assert_schema_documented(repository, repository.database_name, GUARDED_TABLES)
 
         objects = registered_objects(
-            repository, (OBJECT_CODE, 'MDB', 'MCM', 'EXECUTION_HISTORY'))
-        collection_object = objects[OBJECT_CODE]
+            repository, (object_code, 'MDB', 'MCM', 'EXECUTION_HISTORY'))
+        collection_object = objects[object_code]
         database_object = objects['MDB']
         master_object = objects['MCM']
 
         # 실행 시도 ID. MongoDB _id 와 link 의 object_attempt_id 로 같이 쓴다.
-        attempt_id = next_execution_history_id(repository, objects['EXECUTION_HISTORY'])
+        attempt_id = next_execution_history_id(repository, objects['EXECUTION_HISTORY'], program_id)
         # Level 4 문서 ID. MCM 클래스 ID 를 재사용하지 않는다(common/database.py 규칙).
         document_master_id = reserve_document_master_id(
-            repository, master_object, ACTOR, CLIENT_IP, PROGRAM_ID)
+            repository, master_object, ACTOR, CLIENT_IP, program_id)
 
         created_dt = now_kst()
         document.update({
@@ -277,7 +414,7 @@ def save_triple(document: dict) -> dict:
             'created_dt': created_dt,
             'created_by': ACTOR,
             'client_ip': CLIENT_IP,
-            'program_id': PROGRAM_ID,
+            'program_id': program_id,
         })
 
         with MariaMongoWriteService(repository, mongodb) as writer:
@@ -289,15 +426,15 @@ def save_triple(document: dict) -> dict:
                     mongodb_status_code, execution_status_code, history_status_code,
                     created_by, program_id, client_ip)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (attempt_id, attempt_id, 'OBJECT_RUNTIME', OBJECT_CODE,
+                (attempt_id, attempt_id, 'OBJECT_RUNTIME', object_code,
                  collection_object['object_id'], document_master_id, 'READY', 'READY',
-                 'RUNNING', 'READY', ACTOR, PROGRAM_ID, CLIENT_IP),
+                 'RUNNING', 'READY', ACTOR, program_id, CLIENT_IP),
                 expected_affected_rows=1,
             )
 
             # 7-2 MongoDB 문서. 실패 시 이 문서만 보상 삭제된다.
             writer.insert_mongodb_document(
-                collection_name=COLLECTION, document=document,
+                collection_name=collection, document=document,
                 compensation_filter={'_id': attempt_id},
             )
 
@@ -311,7 +448,7 @@ def save_triple(document: dict) -> dict:
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (attempt_id, collection_object['object_id'], master_object['object_id'],
                  'MONGODB', database_object['object_id'], collection_object['object_id'],
-                 document_master_id, ACTOR, CLIENT_IP, PROGRAM_ID),
+                 document_master_id, ACTOR, CLIENT_IP, program_id),
                 expected_affected_rows=1,
             )
 
@@ -327,7 +464,7 @@ def save_triple(document: dict) -> dict:
             )
         # 8. with 블록을 정상 종료하면 MariaDB commit 이 끝난 상태다.
 
-        return dict(db=getattr(config, 'MONGO_DB', '미확인'), collection=COLLECTION,
+        return dict(db=getattr(config, 'MONGO_DB', '미확인'), collection=collection,
                     document_id=attempt_id,
                     execution_history_id=attempt_id,
                     object_attempt_id=attempt_id,
@@ -421,7 +558,7 @@ def save_node(state: AgentState) -> dict:
         score70_only=sum(1 for r in state['results'] if r['total'] >= PASS_LINE),
         hard_exclusion_applied=False,          # 스킬 2-2 미적용 사실을 문서에도 남긴다
         selection_status='점수 상위 후보(선정 아님)',
-        value_pool='KODEX200 상위 30종목(업종 중앙값 아님)',
+        value_pool='KRX 시가총액 상위 200종목(KOSPI200 근사, KRX 실패 시 KODEX200 상위 30) — 업종 중앙값 아님',
         report=state['report'],
         results=state['results'],
     )

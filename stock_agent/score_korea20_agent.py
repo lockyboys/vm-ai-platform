@@ -1,3 +1,20 @@
+# =============================================================================
+# File Name   : stock_agent/score_korea20_agent.py
+# Purpose     : 한국 후보 20종목을 DART·KIS 1차 자료로 100점 채점하고 KRX 공식 종가로 대조하는 LangGraph 에이전트
+# Author      : PARK HEAKYU
+# Created     : 2026-12-07
+# Description : 조회 전용(쓰기·발송·DB 없음). 결과는 JSON 한 줄씩 출력하고 main() 이 목록으로 돌려준다.
+#               korea_daily_report_agent · stock_orchestrator_agent · score_backtest_korea20_agent 가 재사용한다.
+# =============================================================================
+# CHANGE HISTORY
+# =============================================================================
+# 20261207 | CLAUDE | score_korea20.py 최초 작성(7항목 100점 + 항목별 근거 출력)
+# 20261208 | CLAUDE | LangGraph 그래프로 전환, 파일명 score_korea20.py → score_korea20_agent.py
+# 20261209 | CLAUDE | 폴더명 오타 stack_agent → stock_agent (경로·import 만 변경)
+# 20261210 | -      | KRX 공식 Open API 이용 승인(유가증권 일별매매정보·종목기본정보·KOSPI 시리즈 일별시세)
+# 20261213 | CLAUDE | krx_lookup_status 추가: KRX 응답 0건(08:00 갱신 전)과 '종목 자료 없음' 구분.
+#                     주석 현행화(KRX 승인 반영).
+# =============================================================================
 """한국 후보 20종목 100점 채점 에이전트 + 항목별 근거 출력 (조회 전용).
 
 LangGraph 그래프로 동작한다. 노드 구성과 체크포인트는 파일 아래쪽
@@ -14,19 +31,21 @@ LangGraph 그래프로 동작한다. 노드 구성과 체크포인트는 파일 
   - KIS inquire-daily-itemchartprice : 일봉                            → 상대강도·매수시점
   - KIS inquire-price                : PER·PBR                        → 가치
   - KIS inquire-component-stock-price: KODEX200(069500) 구성종목       → 가치 비교 모집단
+  - KRX 공식 Open API stk_bydd_trd   : 유가증권 일별매매정보 종가(KRX_AUTH_KEY) → krx_check(KIS 종가 대조, 채점에는 미사용)
+    · 전 영업일 자료는 다음 영업일 08:00 에 갱신된다. 그 전에 돌면 'KRX 미발표(전 영업일 자료는 08:00 갱신)'.
+    · 승인 기간: 일별매매정보·KOSPI 시리즈 2027-01-09 까지(갱신 신청 필요), 종목기본정보 2027-12-09 까지.
 
 ★ 가치 지표의 한계 (반드시 함께 읽을 것)
   - score_rules 의 가치 지표 정의는 '동종(업종) 중앙값 대비 할인율'이다.
   - 업종 중앙값은 상장사 전수 조사가 필요해(약 5,000회 호출) 오늘 범위에서 불가능하다.
-  - KOSPI200 전체 목록도 아직 받을 수 없다. KIS 는 상위 30종목만 주고, KRX 공식 Open API 는
-    인증키는 발급됐으나 서비스별 이용신청 승인 전이라 401 이 온다(2026-12-07 확인).
-    또한 KRX 공식 API 에는 '지수 구성종목' 서비스 자체가 없어, 승인 후에도
-    유가증권 일별매매정보의 시가총액 상위 200종목으로 대신해야 한다.
+  - KOSPI200 전체 목록은 아직 쓰지 않는다. KIS 는 상위 30종목만 준다.
+    KRX 공식 Open API 는 2026-12-10 승인됐지만(2026-12-07 에는 401), '지수 구성종목' 서비스 자체가 없어
+    유가증권 일별매매정보의 시가총액 상위 200종목으로 대신해야 한다(아래 TODO).
   - 그래서 2026-12-07 사용자 승인에 따라 **KODEX200 상위 30종목 중앙값**을 임시 기준으로 쓴다.
     대형주에 치우친 모집단이므로 '싸다/비싸다'는 대형주 대비 상대 평가로만 읽어야 한다.
-  - ★TODO(모집단 교체): KRX Open API 의 '유가증권 일별매매정보'(stk_bydd_trd) 서비스
-    이용신청이 승인되면, 그 응답의 시가총액으로 **시가총액 상위 200종목**을 뽑아 모집단을 교체할 것.
-    교체 전까지 가치 20점은 '대형주 30종목 대비 상대 평가'이며 업종 중앙값이 아니다.
+  - ✅2026-12-13 모집단 교체 완료: KIS 연속조회로도 30종목만 온다는 것을 확인했고(kis_kospi200_continuation_probe.py),
+    stk_bydd_trd 의 시가총액(MKTCAP)으로 **시가총액 상위 200종목**(보통주, 스팩·리츠 제외)을 모집단으로 쓴다.
+    KRX 조회가 실패하면 예전 KODEX200 상위 30종목으로 대신하고 fallback_reason 을 남긴다. 여전히 업종 중앙값은 아니다.
   - 금융(105560/055550/086790)은 PBR, 그 외는 PER 로 비교한다. 다만 PBR 중앙값도 같은
     30종목 전체에서 구하므로 순수 금융 동종 비교가 아니다. 이 점을 출력에도 남긴다.
 
@@ -119,7 +138,7 @@ CASHFLOW_NAMES = ('영업활동현금흐름', '영업활동으로인한현금흐
 SOURCE = {
     'demand': 'DART fnlttSinglAcnt.json 매출액 당기/전기 누계',
     'profit': 'DART fnlttSinglAcnt.json 영업이익 당기/전기 누계',
-    'value': 'KIS inquire-price PER/PBR + KODEX200 상위30 중앙값(업종 중앙값 아님)',
+    'value': 'KIS inquire-price PER/PBR + KRX 유가증권 시가총액 상위 200종목(KOSPI200 근사) 중앙값(업종 중앙값 아님)',   # pool_node 가 실제 모집단 이름으로 덮어쓴다
     'finance': 'DART fnlttSinglAcntAll.json 영업활동현금흐름 ÷ 매출액',
     'payout': 'DART alotMatter.json 주당 현금배당금 ÷ KIS 종가',
     'relative': 'KIS 일봉 63거래일 종목수익률 − 069500 수익률',
@@ -227,6 +246,70 @@ def build_value_pool(client: KisMarketData) -> dict:
         if info['pbr'] and info['pbr'] > 0:
             pbrs.append(info['pbr'])
     return dict(members=members,
+                per_median=statistics.median(pers) if pers else None, per_samples=len(pers),
+                pbr_median=statistics.median(pbrs) if pbrs else None, pbr_samples=len(pbrs))
+
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-13 추가: KRX 시가총액 상위 200종목 모집단 (KOSPI200 근사)
+# ---------------------------------------------------------------------------
+KRX_POOL_LABEL = 'KRX 유가증권 시가총액 상위 200종목(KOSPI200 근사)'   # 새 기본 모집단 이름
+KIS_POOL_LABEL = 'KODEX200 상위 30종목'                               # KRX 실패 시 대체 모집단 이름
+KRX_POOL_SIZE = 200
+KRX_POOL_MIN = 150          # 이보다 적게 모이면 모집단으로 쓰지 않고 대체한다
+POOL_EXCLUDE_WORDS = ('스팩', '리츠')   # 지수 편입 대상이 아닌 종목 유형(KOSPI200 은 보통주 중심)
+
+
+def krx_top_by_mktcap(rows: list, bas_dd: str, size: int = KRX_POOL_SIZE) -> list[tuple]:
+    """KRX stk_bydd_trd 행에서 그날(bas_dd) 보통주(6자리, 끝자리 0)만 골라 시가총액 큰 순서로 size 개를 돌려준다.
+
+    - 우선주(끝자리 0 이 아님), 스팩·리츠는 뺀다. 시가총액이 없거나 0 이하인 행도 뺀다(지어내지 않음).
+    - 반환: [(종목코드, 종목명, 시가총액), ...]
+    """
+    picked = []
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get('BAS_DD') != bas_dd:
+            continue
+        code = str(row.get('ISU_CD') or '').strip()
+        name = str(row.get('ISU_NM') or '').strip()
+        cap = number(row.get('MKTCAP'))
+        if len(code) != 6 or not code.isdigit() or not code.endswith('0'):
+            continue
+        if any(word in name for word in POOL_EXCLUDE_WORDS) or not cap or cap <= 0:
+            continue
+        picked.append((code, name, cap))
+    picked.sort(key=lambda item: item[2], reverse=True)
+    return picked[:size]
+
+
+def build_value_pool_krx200(client: KisMarketData, krx_key: str, bas_dd: str) -> dict:
+    """KRX 시가총액 상위 200종목의 PER·PBR 중앙값을 구한다(종목별 PER·PBR 은 KIS 현재가 API).
+
+    - KRX 조회 실패·행 부족이면 ValueError 를 올려 pool_node 가 기존 30종목 모집단으로 대신하게 한다.
+    - 0 이하이거나 조회 실패한 PER·PBR 은 중앙값에서 뺀다(지어내지 않는다).
+    """
+    reply = krx_openapi_probe.call('/svc/apis/sto/stk_bydd_trd', krx_key, bas_dd)
+    data = reply.get('data')
+    rows = data.get('OutBlock_1') if isinstance(data, dict) else None
+    if not reply.get('ok') or not isinstance(rows, list):
+        raise ValueError(f"KRX 조회 실패({reply.get('status') or reply.get('error') or '응답 형식'})")
+    top = krx_top_by_mktcap(rows, bas_dd)
+    if len(top) < KRX_POOL_MIN:
+        raise ValueError(f'KRX 시가총액 행 부족({len(top)}개, 미발표일 수 있음)')
+    members, pers, pbrs = [], [], []
+    for code, name, cap in top:
+        time.sleep(0.06)                                   # KIS 초당 호출 제한 여유
+        try:
+            info = fetch_price_info(client, code)
+        except Exception:
+            continue
+        members.append(dict(code=code, name=name, per=info['per'], pbr=info['pbr']))
+        if info['per'] and info['per'] > 0:
+            pers.append(info['per'])
+        if info['pbr'] and info['pbr'] > 0:
+            pbrs.append(info['pbr'])
+    return dict(members=members, label=KRX_POOL_LABEL, source_day=bas_dd,
                 per_median=statistics.median(pers) if pers else None, per_samples=len(pers),
                 pbr_median=statistics.median(pbrs) if pbrs else None, pbr_samples=len(pbrs))
 
@@ -346,13 +429,34 @@ def bench_node(state: AgentState) -> dict:
 
 # 가치 20점의 비교 모집단을 만든다. 업종 중앙값이 아니라는 한계를 함께 찍는다.
 def pool_node(state: AgentState) -> dict:
-    """KODEX200 상위 30종목의 PER·PBR 중앙값을 구해 상태에 넣는다."""
-    pool = build_value_pool(_client())
-    print(json.dumps(dict(value_pool='KODEX200 상위 30종목',
+    """가치 비교 모집단의 PER·PBR 중앙값을 구해 상태에 넣는다(2026-12-13 교체).
+
+    1순위: KRX 시가총액 상위 200종목(기준일 = KODEX200 일봉 마지막 날).
+    대체: KRX 키 없음·조회 실패·행 부족이면 예전 KODEX200 상위 30종목으로 하고 fallback_reason 을 남긴다.
+    근거 출처(SOURCE['value'])를 실제로 쓴 모집단 이름으로 바꿔, 메일·DB 근거에 그대로 찍히게 한다.
+    """
+    client = _client()
+    bench = state.get('bench') or []
+    day = bench[-1]['date'].replace('-', '') if bench else None
+    krx_key = os.getenv(krx_openapi_probe.KEY_NAME)
+    pool, reason = None, None
+    if day and krx_key:
+        try:
+            pool = build_value_pool_krx200(client, krx_key, day)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+    else:
+        reason = 'KRX 키 또는 기준일 없음'
+    if pool is None:
+        pool = build_value_pool(client)
+        pool.update(label=KIS_POOL_LABEL, fallback_reason=reason)
+    SOURCE['value'] = f"KIS inquire-price PER/PBR + {pool['label']} 중앙값(업종 중앙값 아님)"
+    print(json.dumps(dict(value_pool=pool['label'], source_day=pool.get('source_day'),
+                          fallback_reason=pool.get('fallback_reason'),
                           members=len(pool['members']),
                           per_median=pool['per_median'], per_samples=pool['per_samples'],
                           pbr_median=pool['pbr_median'], pbr_samples=pool['pbr_samples'],
-                          caveat='업종 중앙값이 아님. 대형주 편중이라 상대 평가로만 해석할 것'),
+                          caveat='업종 중앙값이 아님. 대형주 중심 모집단이라 상대 평가로만 해석할 것'),
                      ensure_ascii=False))
     return {'pool': pool}
 
@@ -369,6 +473,18 @@ def krx_closes(rows: list, bas_dd: str) -> dict:
         if code and price and price > 0:
             closes[code] = price
     return closes
+
+
+def krx_lookup_status(rows: list) -> str:
+    """KRX 응답 행이 있는데 종목이 없는 경우와, 행 자체가 0건인 경우를 구분한다 (2026-12-13).
+
+    - KRX 공식 Open API 는 전 영업일 자료를 다음 영업일 08:00 에 갱신한다.
+      예약 작업이 07:13 에 돌면 행이 0건으로 와서 예전에는 '자료 없음'으로만 보였다.
+    - 행 0건이면 미발표로, 행은 있는데 대상 종목이 없으면 기존 문구를 그대로 쓴다.
+    """
+    if not rows:
+        return 'KRX 미발표(전 영업일 자료는 08:00 갱신)'
+    return '해당 거래일·종목 자료 없음'
 
 
 def collect_node(state: AgentState) -> dict:
@@ -398,7 +514,7 @@ def collect_node(state: AgentState) -> dict:
                 rows = data.get('OutBlock_1') if isinstance(data, dict) else None
                 if reply.get('ok') and isinstance(rows, list):
                     prices = krx_closes(rows, day)
-                    status = '해당 거래일·종목 자료 없음'
+                    status = krx_lookup_status(rows)  # 행 0건(08:00 갱신 전)과 종목 없음을 구분
                 else:
                     status = f"조회 실패 ({reply.get('status') or reply.get('error') or '응답 형식'})"
             daily[day] = prices, status

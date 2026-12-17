@@ -1,9 +1,28 @@
-# stock_agent/global_stock_agent.py
+# =============================================================================
+# File Name   : stock_agent/global_stock_agent.py
+# Purpose     : 글로벌(6개 시장) 주식 후보를 시세·공시 근거로 채점해 보고서를 만드는 LangGraph 리서치 에이전트
+# Author      : PARK HEAKYU
+# Created     : 2026-12 (최초 작성일 미확인)
+# Description : KIS 일봉 + Gemini 검색 공시 근거로 채점하고, preview 가 아니면 텔레그램으로 보낸다.
+#               LIMITS·score_rules·price_score 는 score_korea20_agent·stock_orchestrator_agent 등이 재사용한다.
+# =============================================================================
+# CHANGE HISTORY
+# =============================================================================
+# 20261207 | -      | harness/mcp/tools/execution_tools.py 수정으로 실행기도 --preview 전달 가능.
+#                     크론 예약(crontab/register_global_stock_agent.py)은 사용자가 주석 처리해 멈춤.
+# 20261209 | -      | 폴더명 오타 stack_agent → stock_agent (git mv, import·경로·주석 동시 수정)
+# 20261213 | CLAUDE | 주석 현행화(오전 7시 크론 → 현재 멈춤 상태 반영). 코드 변경 없음.
+# 20261213 | CLAUDE | 사용자 요청: 미국 리츠 실적 조회(SEC EDGAR 실적 8-K 보도자료의 주당 FFO·임대율) 추가.
+#                     sec_get / parse_reit_release / fetch_reit_ffo_occupancy. 오케스트레이터 보유 점검이 사용.
+# 20261213 | CLAUDE | parse_reit_release 수정: 첫 'FFO' 뒤 400자 안의 순이익 EPS($0.41·$0.19)를 FFO 로 읽던 오류.
+#                     'FFO was $X million, or $Y per diluted share ... compared to ..., or $Z' 문장만 읽는다.
+# =============================================================================
 """글로벌 주식 후보를 시세·공시 근거로 채점해 보고서를 만드는 일일 리서치 에이전트.
 
 실행 방법
 - `python stock_agent/global_stock_agent.py --preview` : 채점만 하고 표준출력으로 보여 준다.
-- `python stock_agent/global_stock_agent.py`           : 채점 후 텔레그램으로 발송한다(오전 7시 크론).
+- `python stock_agent/global_stock_agent.py`           : 채점 후 텔레그램으로 발송한다.
+  (예전 오전 7시 크론은 2026-12-07 사용자가 주석 처리해 멈춰 둔 상태다. 국내는 korea_daily_report_agent 가 대신한다.)
 - 2026-12-07 harness/mcp/tools/execution_tools.py 를 고쳐 SPS MCP 실행기도 --preview 를
   그대로 전달할 수 있다(EXECUTION_ROOTS 에 stack_agent 추가, LOCAL_ARGV_ALLOWLIST 에 --preview 추가).
   그 전까지 쓰던 우회 진입점 FastAPI/LangGraph/run_stock_preview.py 는 불필요해져 삭제했다.
@@ -31,8 +50,11 @@ import fcntl
 import json
 import math
 import os
+import re
 import sys
 import sqlite3
+import time
+import urllib.request
 from contextlib import closing
 from typing import TypedDict
 from uuid import uuid4
@@ -98,6 +120,134 @@ def score_rules(symbol):
         rules["demand"] = ("수요", "신계약가치 증가율(전년동기, %)", (0, 3, 6, 10, 20))
         rules["finance"] = ("재무", "그룹 자본 커버리지 비율(%)", (100, 130, 160, 190, 220))
     return rules
+
+
+# ---------------------------------------------------------------------------
+# 미국 리츠 실적(주당 FFO·임대율) — SEC EDGAR 조회 (2026-12-13 사용자 요청)
+# ---------------------------------------------------------------------------
+# 왜 여기 두나: 미국 종목 자료 조회는 글로벌 에이전트 소관이다. stock_orchestrator_agent 의
+#   보유 종목 조치 조건(킴코 리얼티 '임대율·주당 FFO 동반 하락')이 이 함수를 불러 쓴다.
+# 경로 근거(2026-12-13 웹 확인, 서버에서 data.sec.gov 200 응답 확인):
+#   - 공시 목록 : https://data.sec.gov/submissions/CIK##########.json (키 불필요, CIK 10자리)
+#                 https://www.sec.gov/search-filings/edgar-application-programming-interfaces
+#   - 공정 접근 : User-Agent(요청자 이름 + 연락처) 필수, 초당 10회 이하
+#                 https://www.sec.gov/os/accessing-edgar-data
+#   - FFO 는 비GAAP 지표라 XBRL(companyfacts)에 없다. 실적 8-K(Item 2.02)의 첨부 보도자료
+#     Exhibit 99.1 본문에서 읽는다. 예) Kimco 2026 3분기
+#     https://www.sec.gov/Archives/edgar/data/0000879101/000119312526436941/kim-ex99_1.htm
+# 한계: 보도자료 문구가 바뀌면 읽기에 실패할 수 있다. 그때는 None(미확인)으로 두고 지어내지 않는다.
+# User-Agent 값은 소스에 적지 않는다. 사용자가 .env 또는 보호 secrets 파일에 SEC_USER_AGENT=이름 연락처
+#   형태로 직접 넣는다. 없으면 조회하지 않고 'SEC_USER_AGENT 미설정' 으로 돌려준다.
+SEC_USER_AGENT_ENV = "SEC_USER_AGENT"
+SEC_MIN_INTERVAL = 0.2        # 요청 간격(초). 초당 5회 이하로 규칙(10회)보다 낮게 둔다.
+
+
+def sec_user_agent():
+    """SEC_USER_AGENT 를 환경변수 → .env → 보호 secrets 파일 순서로 찾는다. 값은 출력하지 않는다."""
+    value = os.getenv(SEC_USER_AGENT_ENV, "").strip()
+    if value:
+        return value
+    try:
+        import config
+        from dotenv import dotenv_values
+    except ImportError:
+        return ""
+    for filename in (ROOT / ".env", Path(getattr(config, "SPS_MCP_WORKER_SECRETS_FILE", ""))):
+        try:
+            values = dotenv_values(filename) if filename.is_file() else {}
+        except (OSError, PermissionError):
+            values = {}
+        if (values.get(SEC_USER_AGENT_ENV) or "").strip():
+            os.environ[SEC_USER_AGENT_ENV] = values[SEC_USER_AGENT_ENV].strip()
+            return os.environ[SEC_USER_AGENT_ENV]
+    return ""
+
+
+def sec_get(url):
+    """SEC 문서 1건을 받아 바이트로 돌려준다. User-Agent 를 넣고 요청 사이에 간격을 둔다."""
+    agent = sec_user_agent()
+    if not agent:
+        raise RuntimeError("SEC_USER_AGENT 미설정")
+    time.sleep(SEC_MIN_INTERVAL)
+    request = urllib.request.Request(url, headers={"User-Agent": agent})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def parse_reit_release(html):
+    """리츠 실적 보도자료 본문에서 주당 FFO(당기·전년 동기)와 임대율(%)을 읽는다.
+
+    - 태그를 지우고 공백을 하나로 줄인 뒤 정규식으로 찾는다. 못 찾은 값은 None(미확인).
+    - FFO  : 'FFO was $316.2 million, or $0.47 per diluted share, ... compared to $300.3 million, or $0.44 per
+             diluted share' — 'FFO' 가 주어인 문장만 읽는다(같은 문단의 순이익 EPS·연간 전망을 읽지 않게).
+             없으면 '(FFO) per diluted share to $0.47' 문장으로 당기 값만 읽는다.
+    - 임대율: 'portfolio occupancy ... 96.6%' 를 먼저 찾고, 없으면 'occupancy ... %' 를 찾는다.
+    2026-12-13 실제 Kimco 3분기 Ex.99.1 문장으로 재현 테스트(test_parse_reit_release_skips_net_income_eps).
+    """
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = re.sub(r"&nbsp;|&#160;|&#xa0;", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    out = {"ffo": None, "ffo_prev": None, "occupancy": None}
+    amount = r"\$\s?[\d.,]+\s*(?:million|billion|thousand)?,?\s*"
+    found = re.search(r"\bFFO\b\)?\s+(?:was|were|totaled|of)\s+" + amount + r"or\s+\$\s?(\d+\.\d{2})\s+per diluted share"
+                      r"(?:[^$]{0,120}?compared to\s+" + amount + r"or\s+\$\s?(\d+\.\d{2})\s+per diluted share)?",
+                      text, re.I)
+    if found:
+        out["ffo"] = float(found.group(1))
+        out["ffo_prev"] = float(found.group(2)) if found.group(2) else None
+    else:
+        found = re.search(r"\bFFO\b\W{0,3}\s*per diluted share\s+(?:to|of|was)\s+\$\s?(\d+\.\d{2})", text, re.I)
+        if found:
+            out["ffo"] = float(found.group(1))
+    found = (re.search(r"portfolio occupancy[^%]{0,120}?(\d{2}\.\d)\s?%", text, re.I)
+             or re.search(r"occupancy[^%]{0,120}?(\d{2}\.\d)\s?%", text, re.I))
+    if found:
+        out["occupancy"] = float(found.group(1))
+    return out
+
+
+def fetch_reit_ffo_occupancy(cik, releases=2, max_filings=8):
+    """CIK 의 최근 실적 8-K 보도자료에서 주당 FFO·임대율을 최신순으로 releases 건 모은다.
+
+    흐름: submissions API → form '8-K' 이고 items 에 '2.02'(실적 발표)가 든 공시
+          → 공시 폴더 index.json → 이름에 'ex99' 가 든 .htm → parse_reit_release.
+    - FFO 를 읽지 못한 공시는 건너뛴다. 실적 8-K 는 최대 max_filings 건까지만 연다(요청 수 제한).
+    - 조회 실패는 예외 대신 error 에 이유만 남긴다(호출한 쪽이 '미확인'으로 처리).
+    """
+    if not sec_user_agent():
+        return {"releases": [], "error": "SEC_USER_AGENT 미설정"}
+    cik10 = str(cik).strip().zfill(10)
+    try:
+        submissions = json.loads(sec_get(f"https://data.sec.gov/submissions/CIK{cik10}.json"))
+    except Exception as exc:
+        return {"releases": [], "error": f"submissions 조회 실패: {type(exc).__name__}"}
+    recent = (submissions.get("filings") or {}).get("recent") or {}
+    forms = recent.get("form") or []
+    items = recent.get("items") or [""] * len(forms)
+    found, tried = [], 0
+    for form, item, accession, filed in zip(forms, items, recent.get("accessionNumber") or [],
+                                            recent.get("filingDate") or []):
+        if len(found) >= releases or tried >= max_filings:
+            break
+        if form != "8-K" or "2.02" not in (item or ""):
+            continue
+        tried += 1
+        folder = f"https://www.sec.gov/Archives/edgar/data/{int(cik10)}/{accession.replace('-', '')}"
+        try:
+            index = json.loads(sec_get(folder + "/index.json"))
+            names = [d.get("name", "") for d in (index.get("directory") or {}).get("item") or []]
+            exhibit = next((n for n in names
+                            if "ex99" in n.lower().replace("-", "").replace("_", "")
+                            and n.lower().endswith((".htm", ".html"))), None)
+            if not exhibit:
+                continue
+            parsed = parse_reit_release(sec_get(f"{folder}/{exhibit}").decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if parsed["ffo"] is None:
+            continue
+        found.append(dict(parsed, filing_date=filed, url=f"{folder}/{exhibit}"))
+    return {"releases": found, "error": None if found else "실적 보도자료에서 FFO 를 찾지 못함"}
 
 
 # 확인된 날짜·근거·출처가 있는 지표만 채점한다. KIS 가격 지표가 있으면 직접 계산한 값을 우선한다.
