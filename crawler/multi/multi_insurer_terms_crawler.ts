@@ -218,14 +218,40 @@ async function crawlHyundai(
   );
 
   let dlUrl: string | null = null;
+  let ajaxSeq = 0;
+  let lastAjaxMeta: { tranId?: string; status?: number; topKeys?: string[] } = {};
   const tab = await hero.activeTab;
   tab.on('resource', async (r) => {
     // 약관 PDF 또는 파일 다운로드 엔드포인트 후킹 (HTML/JS 제외)
     const ct = r.response?.headers?.['content-type'] ?? '';
     if (/\.pdf(\?|$)|FileActionServlet|fileDownload|download/i.test(r.url) || /application\/pdf/i.test(ct)) {
       dlUrl = r.url;
+      return;
+    }
+    if (r.url.includes('/ajax.xhi') && r.request.method === 'POST') {
+      ajaxSeq += 1;
+      try {
+        const body = await r.response.json;
+        const msg = Array.isArray(body?.messages) ? body.messages[0] : undefined;
+        lastAjaxMeta = {
+          tranId: msg?.tranId,
+          status: r.response?.statusCode,
+          topKeys: body && typeof body === 'object' ? Object.keys(body) : [],
+        };
+      } catch {
+        lastAjaxMeta = { status: r.response?.statusCode };
+      }
     }
   });
+
+  const waitForAjaxOrDom = async (prevSeq: number, maxWaitMs = 3000) => {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      if (ajaxSeq > prevSeq) break;
+      await hero.waitForMillis(150);
+    }
+    await hero.waitForMillis(250);
+  };
 
   const targetStatuses: Array<{ mode: 'selling' | 'discontinued'; label: string }> =
     saleStatusMode === 'selling'
@@ -284,13 +310,14 @@ async function crawlHyundai(
     for (const lv2 of lv2Loop) {
       if (limit > 0 && results.length >= limit) break;
       if (lv2.idx >= 0) {
+        const seqBeforeLv2 = ajaxSeq;
         await hero.getJsValue(`(() => {
           const btns = Array.from(document.querySelectorAll('#div_insCat button.lv2, button.lv2'))
             .filter(el => el.offsetParent !== null);
           const b = btns[${lv2.idx}];
           if (b && typeof b.click === 'function') b.click();
         })()`);
-        await hero.waitForMillis(700);
+        await waitForAjaxOrDom(seqBeforeLv2);
       }
 
       const lv3Items: Array<{ idx: number; label: string }> = await hero.getJsValue(`(() => {
@@ -303,13 +330,14 @@ async function crawlHyundai(
       for (const lv3 of lv3Loop) {
         if (limit > 0 && results.length >= limit) break;
         if (lv3.idx >= 0) {
+          const seqBeforeLv3 = ajaxSeq;
           await hero.getJsValue(`(() => {
             const btns = Array.from(document.querySelectorAll('button.lv3'))
               .filter(el => el.offsetParent !== null);
             const b = btns[${lv3.idx}];
             if (b && typeof b.click === 'function') b.click();
           })()`);
-          await hero.waitForMillis(700);
+          await waitForAjaxOrDom(seqBeforeLv3);
         }
 
         const lv4Items: Array<{ idx: number; label: string }> = await hero.getJsValue(`(() => {
@@ -323,6 +351,7 @@ async function crawlHyundai(
         for (const lv4 of lv4Loop) {
           if (limit > 0 && results.length >= limit) break;
           if (lv4.idx >= 0) {
+            const seqBeforeLv4 = ajaxSeq;
             await hero.getJsValue(`(() => {
               const selectors = 'button.lv4, #div_insPrd button, #div_insPrd a, [id*="Prd"] button, [id*="prd"] button, [id*="Goods"] button';
               const btns = Array.from(document.querySelectorAll(selectors))
@@ -330,7 +359,7 @@ async function crawlHyundai(
               const b = btns[${lv4.idx}];
               if (b && typeof b.click === 'function') b.click();
             })()`);
-            await hero.waitForMillis(700);
+            await waitForAjaxOrDom(seqBeforeLv4);
           }
 
           let pageNo = 1;
@@ -374,7 +403,8 @@ async function crawlHyundai(
       if (!pageSig || visitedSignatures.has(pageSig)) break;
       visitedSignatures.add(pageSig);
 
-      console.log(`[hyundai:${statusTarget.mode}:${lv2.label}/${lv3.label}/${lv4.label || '-'}:p${pageNo}] 탐색 행 ${rows.length}건 (docTypes=${docTypesMode})`);
+      const ajaxInfo = lastAjaxMeta.tranId ? ` tranId=${lastAjaxMeta.tranId}` : '';
+      console.log(`[hyundai:${statusTarget.mode}:${lv2.label}/${lv3.label}/${lv4.label || '-'}:p${pageNo}] 탐색 행 ${rows.length}건 (docTypes=${docTypesMode}${ajaxInfo})`);
       for (const r of rows) {
         if (limit > 0 && results.length >= limit) break;
         const effectiveName = lv4.label && r.name.length < 4 ? lv4.label : r.name;
