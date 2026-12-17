@@ -918,6 +918,10 @@ STOCK_ANALYSIS = {
         "KR": ("/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice", "FHKST03010100"),
         "US": ("/uapi/overseas-price/v1/quotations/dailyprice", "HHDFS76240000"),
         "KR_PRICE": ("/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100"),
+        # 2026-12-13 추가(사용자 요청: 미국 보유 종목 원화 환산). 해외주식 현재가상세 — 응답 output 의
+        # t_rate(당일환율)·p_rate(전일환율)를 환율 출처로 쓴다. 근거: algolab.co.kr KIS 해외시세 정리(2026),
+        # 실제 응답 필드는 첫 실행에서 확인한다(미확인). 조회 전용이며 주문 경로가 아니다.
+        "US_PRICE_DETAIL": ("/uapi/overseas-price/v1/quotations/price-detail", "HHDFS76200200"),
         "ETF_COMPONENTS": ("/uapi/etfetn/v1/quotations/inquire-component-stock-price",
                            "FHKST121600C0"),
     },
