@@ -2,12 +2,13 @@
 # File Name   : stock_agent/harness2_memory_prompt_controller.py
 # Purpose     : harness2 EXPERIENCE(cue/lesson/confidence/verdict) 구조로 메모리를 적재·조회하고,
 #               20·60거래일 사후 검증(verdict_json: HELPED/HURT/NEUTRAL) 결과를 반영해
-#               프롬프트 지침과 LLM 판단으로 그래프 분기·프롬프트 제어를 수행하는 모듈
+#               프롬프트 지침과 LLM 판단(또는 설정된 LLM 호출기)으로 그래프 분기·프롬프트 제어를
+#               수행하는 모듈
 # Author      : PARK HEAKYU
 # Created     : 2026-12-18
 # Description : 기존 stock_agent/korea_daily_report_agent.py, register_korea_score_object_agent.py,
 #               verdict_observe_agent.py 를 훼손하지 않으면서, 사후 판정(verdict_json) 결과를
-#               실제 메모리 가중·교훈 보정·프롬프트 제어에 활용한다.
+#               실제 메모리 가중·교훈 보정·프롬프트 제어에 활용하고 MongoDB 적재·LLM 결정을 지원한다.
 # =============================================================================
 """harness2 기반 메모리 + 사후 검증(verdict_json) 연동 + 프롬프트 제어 에이전트 모듈.
 
@@ -15,14 +16,17 @@
     1) 사후 검증(verdict_json) 활용: verdict_observe_agent.py 가 기록하는
        d20 / d60 의 verdict('HELPED', 'HURT', 'NEUTRAL'), excess_pp, measured_count 등을
        읽어 메모리 신뢰도·우선순위와 프롬프트 경고/강화 지침에 반영한다.
-    2) 메모리 저장·조회: cue_text, lesson_text, confidence_code, verdict_json 형태의
-       경험(EXPERIENCE) 메모리를 관리하고, 문맥 매칭과 사후 판정 결과를 합산해 회상한다.
-    3) 프롬프트 제어: 사후 판정이 반영된 교훈과 현재 상태를 프롬프트에 조합하고,
-       LLM(또는 규칙 폴백)이 다음 노드('research' | 'analysis' | 'report' | 'end')와
-       수정된 단계별 프롬프트를 결정한다.
+    2) 메모리 저장·조회 및 MongoDB 연동: cue_text, lesson_text, confidence_code, verdict_json 형태의
+       경험(EXPERIENCE) 메모리를 관리하고, 문맥 매칭·사후 판정 가중치를 합산해 회상하며
+       stock_korea_daily_score 컬렉션(또는 주입된 reader)에서 메모리를 불러온다.
+    3) 프롬프트 제어 및 LLM 결정: 사후 판정이 반영된 교훈과 현재 상태를 프롬프트에 조합하고,
+       주입된 llm_decider 또는 기본 LLM 호출기(Gemini 등)·규칙 폴백으로
+       다음 노드('research' | 'analysis' | 'report' | 'end')와 수정된 프롬프트를 결정한다.
 """
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
@@ -113,6 +117,31 @@ def summarize_verdict_feedback(verdict_json: dict[str, Any] | None) -> dict[str,
     }
 
 
+def evaluate_confidence_code(
+    *,
+    measured_count: int,
+    valid_ratio: float | None = None,
+    min_high_samples: int = 30,
+    min_medium_samples: int = 1,
+    min_high_ratio: float = 0.99,
+    min_medium_ratio: float = 0.80,
+    fallback: str = "LOW",
+) -> str:
+    """적재 시점 표본 수와 통과율로 harness2 confidence_code를 판정한다.
+
+    기본값(min_high_samples=30)은 stock_korea_daily_score의 사후 검증 기준을 따른다.
+    보험 약관 크롤러 등 다른 도메인은 호출 시 min_high_samples 등을 오버라이드할 수 있다.
+    """
+    if measured_count <= 0:
+        return fallback
+    ratio = 1.0 if valid_ratio is None else float(valid_ratio)
+    if measured_count >= min_high_samples and ratio >= min_high_ratio:
+        return "HIGH"
+    if measured_count >= min_medium_samples and ratio >= min_medium_ratio:
+        return "MEDIUM"
+    return "LOW"
+
+
 class Harness2MemoryStore:
     """인메모리 + 키워드 매칭 + 사후 검증(verdict_json) 가중치 기반 경험 메모리 저장소.
 
@@ -150,6 +179,133 @@ class Harness2MemoryStore:
         scored.sort(key=lambda pair: pair[0], reverse=True)
         matched = [item for score, item in scored if score > 0]
         return (matched or [item for _, item in scored])[:limit]
+
+    @classmethod
+    def from_documents(
+        cls,
+        documents: list[dict[str, Any]],
+        *,
+        apply_confidence_thresholds: bool = True,
+        min_high_samples: int = 30,
+        min_medium_samples: int = 1,
+        min_high_ratio: float = 0.99,
+        min_medium_ratio: float = 0.80,
+    ) -> "Harness2MemoryStore":
+        """stock_korea_daily_score 형태 문서 목록에서 경험 메모리를 적재한다."""
+        memories: list[Harness2ExperienceMemory] = []
+        for doc in documents or []:
+            if not isinstance(doc, dict):
+                continue
+            cue_text = str(doc.get("cue_text") or "").strip()
+            lesson_text = str(doc.get("lesson_text") or "").strip()
+            if not cue_text or not lesson_text:
+                continue
+            verdict_json = doc.get("verdict_json") if isinstance(doc.get("verdict_json"), dict) else {}
+            raw_confidence = str(doc.get("confidence_code") or "MEDIUM").strip().upper() or "MEDIUM"
+            if apply_confidence_thresholds:
+                verdict_info = summarize_verdict_feedback(verdict_json)
+                raw_measured = doc.get("measured_count")
+                measured_count = (
+                    int(raw_measured)
+                    if isinstance(raw_measured, (int, float))
+                    else int(verdict_info["measured_count"])
+                )
+                raw_ratio = doc.get("valid_ratio")
+                valid_ratio = float(raw_ratio) if isinstance(raw_ratio, (int, float)) else None
+                confidence_code = evaluate_confidence_code(
+                    measured_count=measured_count,
+                    valid_ratio=valid_ratio,
+                    min_high_samples=min_high_samples,
+                    min_medium_samples=min_medium_samples,
+                    min_high_ratio=min_high_ratio,
+                    min_medium_ratio=min_medium_ratio,
+                    fallback=raw_confidence,
+                )
+            else:
+                confidence_code = raw_confidence
+            memories.append(
+                Harness2ExperienceMemory(
+                    cue_text=cue_text,
+                    lesson_text=lesson_text,
+                    confidence_code=confidence_code,
+                    verdict_json=verdict_json,
+                )
+            )
+        return cls(memories)
+
+    @classmethod
+    def from_mongodb(
+        cls,
+        *,
+        collection_name: str = "stock_korea_daily_score",
+        query: dict[str, Any] | None = None,
+        limit: int = 100,
+        document_loader: Callable[[str, dict[str, Any], int], list[dict[str, Any]]] | None = None,
+    ) -> "Harness2MemoryStore":
+        """MongoDB(또는 주입된 document_loader)에서 cue_text/lesson_text/confidence_code/verdict_json을 읽어 적재한다."""
+        filter_query = dict(query or {})
+        if document_loader is not None:
+            docs = document_loader(collection_name, filter_query, limit)
+            return cls.from_documents(docs)
+
+        from stock_agent import korea_daily_report_agent as rpt
+
+        mongodb = rpt.open_mongodb()
+        docs = mongodb.find(collection_name, filter_query, sort=[("_id", -1)], limit=limit)
+        return cls.from_documents(list(docs or []))
+
+
+def _parse_json_decision(raw_text: str) -> dict[str, Any]:
+    """LLM 응답 텍스트에서 JSON 객체({'next_step', 'updated_prompt'})를 안전하게 추출한다."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        lines = [line for line in cleaned.splitlines() if not line.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def default_llm_step_decider(prompt: str, state: dict[str, Any]) -> dict[str, Any]:
+    """환경 변수에 설정된 Gemini 키가 있으면 REST 호출로 단계·프롬프트를 결정한다."""
+    gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if gemini_key:
+        import urllib.request
+
+        model = (os.getenv("HARNESS2_DECIDER_MODEL") or "gemini-2.5-flash").strip()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+        system_instruction = (
+            "당신은 한국 주식 리포트 LangGraph 제어기입니다. "
+            "반드시 JSON만 반환하세요: {\"next_step\": \"research|analysis|report|end\", \"updated_prompt\": \"...\"}."
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": f"{system_instruction}\n\n{prompt}"}]}],
+            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            candidates = body.get("candidates") or []
+            parts = (((candidates[0] or {}).get("content") or {}).get("parts") or [])
+            text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+            return _parse_json_decision(text)
+        except Exception:
+            return {}
+
+    return {}
 
 
 def build_controlled_prompt(
@@ -214,14 +370,15 @@ def decide_next_step_with_llm(
 
     if llm_decider is not None:
         raw_decision = llm_decider(prompt, state)
-        candidate = str(raw_decision.get("next_step", "")).strip().lower()
-        next_step: NextStep = candidate if candidate in ALLOWED_NEXT_STEPS else "analysis"  # type: ignore[assignment]
-        updated_prompt = str(raw_decision.get("updated_prompt") or prompt)
-        return {
-            "next_step": next_step,
-            "active_prompt": updated_prompt,
-            "step_count": step_count,
-        }
+        if isinstance(raw_decision, dict) and raw_decision:
+            candidate = str(raw_decision.get("next_step", "")).strip().lower()
+            next_step: NextStep = candidate if candidate in ALLOWED_NEXT_STEPS else "analysis"  # type: ignore[assignment]
+            updated_prompt = str(raw_decision.get("updated_prompt") or prompt)
+            return {
+                "next_step": next_step,
+                "active_prompt": updated_prompt,
+                "step_count": step_count,
+            }
 
     # llm_decider 미주입 시 사후 검증(HURT 여부)과 상태 충족도를 함께 고려해 다음 단계를 결정한다.
     has_hurt_memory = any(
@@ -316,3 +473,60 @@ def build_harness2_controlled_graph(
     workflow.add_edge("report", "controller")
 
     return workflow.compile()
+
+
+def format_verdict_report_section(
+    memories: list[Harness2ExperienceMemory],
+    *,
+    max_items: int = 3,
+) -> str:
+    """회상된 경험 메모리의 verdict_json 교훈을 보고서 요약 텍스트 블록으로 포맷한다."""
+    if not memories or max_items <= 0:
+        return ""
+    lines = ["[사후 검증(verdict_json) 교훈 반영]"]
+    for mem in memories[:max_items]:
+        info = summarize_verdict_feedback(mem.verdict_json)
+        verdict = info["latest_verdict"]
+        excess = info["latest_excess_pp"]
+        excess_str = f"{excess:+.1f}%p" if isinstance(excess, (int, float)) else "미측정"
+        lines.append(f"- [{verdict} · {excess_str}] {mem.cue_text}: {mem.lesson_text}")
+    return "\n".join(lines)
+
+
+def compose_daily_report_from_store(
+    base_report: str,
+    *,
+    query: str = "",
+    store: Harness2MemoryStore | None = None,
+    max_items: int = 3,
+    chunk_limit: int = 3800,
+) -> str:
+    """메모리 스토어에서 관련 교훈을 회상해 일일 보고서 본문에 안전하게 결합한다."""
+    active_store = store or Harness2MemoryStore([])
+    recalled = active_store.recall(query.strip() or "시장", limit=max_items)
+    return build_report_with_verdict_feedback(
+        base_report,
+        recalled,
+        max_items=max_items,
+        chunk_limit=chunk_limit,
+    )
+
+
+def build_report_with_verdict_feedback(
+    base_report: str,
+    memories: list[Harness2ExperienceMemory],
+    *,
+    max_items: int = 3,
+    chunk_limit: int = 3800,
+) -> str:
+    """기존 일일 보고서 본문 뒤에 사후 검증(verdict_json) 요약 블록을 안전하게 결합한다."""
+    clean_report = (base_report or "").rstrip()
+    section = format_verdict_report_section(memories, max_items=max_items)
+    if not section:
+        return clean_report
+    if not clean_report:
+        return section[:chunk_limit] if chunk_limit > 0 else section
+    combined = f"{clean_report}\n\n{section}"
+    if chunk_limit > 0 and len(combined) > chunk_limit:
+        return clean_report
+    return combined

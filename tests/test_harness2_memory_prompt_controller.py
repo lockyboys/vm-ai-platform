@@ -11,6 +11,11 @@ from stock_agent.harness2_memory_prompt_controller import (
     Harness2ExperienceMemory,
     Harness2MemoryStore,
     build_harness2_controlled_graph,
+    build_report_with_verdict_feedback,
+    compose_daily_report_from_store,
+    decide_next_step_with_llm,
+    evaluate_confidence_code,
+    format_verdict_report_section,
     summarize_verdict_feedback,
 )
 
@@ -116,3 +121,110 @@ def test_verdict_json_helped_vs_hurt_affects_recall_and_prompt() -> None:
     assert recalled[0] == helped_mem
     assert summarize_verdict_feedback(hurt_mem.verdict_json)["latest_verdict"] == "HURT"
     assert "사후 검증 경고" in summarize_verdict_feedback(hurt_mem.verdict_json)["guidance_note"]
+
+
+def test_from_documents_and_hurt_reverify_fallback() -> None:
+    store = Harness2MemoryStore.from_documents(
+        [
+            {
+                "cue_text": "코스닥 변동성 확대",
+                "lesson_text": "고베타 종목 비중을 그대로 유지한다.",
+                "confidence_code": "MEDIUM",
+                "verdict_json": {"d60": {"verdict": "HURT", "excess_pp": -5.4, "measured_count": 6}},
+            }
+        ]
+    )
+    recalled = store.recall("코스닥 변동성", limit=1)
+    assert len(recalled) == 1
+
+    # 빈 dict를 반환하는 decider는 사후 검증(HURT) 기반 기본 폴백(research 재확인)으로 안전하게 넘어간다.
+    decision = decide_next_step_with_llm(
+        prompt="제어 프롬프트",
+        state={"research_data": {"ok": True}, "reverified_after_hurt": False},
+        llm_decider=lambda _p, _s: {},
+        recalled_memories=recalled,
+    )
+    assert decision["next_step"] == "research"
+
+
+def test_format_verdict_report_section() -> None:
+    mem = Harness2ExperienceMemory(
+        cue_text="환율 급등",
+        lesson_text="현금 비중과 공시를 먼저 확인한다.",
+        confidence_code="HIGH",
+        verdict_json={"d20": {"verdict": "HELPED", "excess_pp": 3.4, "measured_count": 5}},
+    )
+    section = format_verdict_report_section([mem])
+    assert "[사후 검증(verdict_json) 교훈 반영]" in section
+    assert "[HELPED · +3.4%p]" in section
+    assert "현금 비중과 공시를 먼저 확인한다." in section
+    assert format_verdict_report_section([]) == ""
+
+
+def test_build_report_with_verdict_feedback() -> None:
+    mem = Harness2ExperienceMemory(
+        cue_text="코스닥 변동성 확대",
+        lesson_text="고베타 종목 비중을 보수적으로 관리한다.",
+        confidence_code="MEDIUM",
+        verdict_json={"d60": {"verdict": "HURT", "excess_pp": -5.4, "measured_count": 6}},
+    )
+    base = "한국 20종목 채점 | 2026-12-18 08:10:00 KST"
+    merged = build_report_with_verdict_feedback(base, [mem])
+    assert base in merged
+    assert "[사후 검증(verdict_json) 교훈 반영]" in merged
+    assert "[HURT · -5.4%p]" in merged
+
+    # 길이 한도(chunk_limit)를 초과하면 기존 보고서 본문을 훼손하지 않고 안전하게 유지한다.
+    guarded = build_report_with_verdict_feedback(base, [mem], chunk_limit=len(base))
+    assert guarded == base
+
+
+def test_compose_daily_report_from_store() -> None:
+    store = Harness2MemoryStore(
+        [
+            Harness2ExperienceMemory(
+                cue_text="환율 급등",
+                lesson_text="공시·실적 확인 후 보수적 접근",
+                confidence_code="HIGH",
+                verdict_json={"d20": {"verdict": "HELPED", "excess_pp": 2.8, "measured_count": 3}},
+            )
+        ]
+    )
+    composed = compose_daily_report_from_store("한국 20종목 채점 요약", query="환율", store=store)
+    assert "한국 20종목 채점 요약" in composed
+    assert "[HELPED · +2.8%p]" in composed
+    assert compose_daily_report_from_store("한국 20종목 채점 요약", store=None) == "한국 20종목 채점 요약"
+
+
+def test_evaluate_confidence_code_thresholds() -> None:
+    assert evaluate_confidence_code(measured_count=0) == "LOW"
+    assert evaluate_confidence_code(measured_count=10, valid_ratio=0.9) == "MEDIUM"
+    assert evaluate_confidence_code(measured_count=30, valid_ratio=1.0) == "HIGH"
+    assert evaluate_confidence_code(measured_count=30, min_high_samples=30, valid_ratio=0.85) == "MEDIUM"
+    assert evaluate_confidence_code(measured_count=3, min_high_samples=3, valid_ratio=1.0) == "HIGH"
+    assert evaluate_confidence_code(measured_count=5, min_high_samples=3, valid_ratio=0.5) == "LOW"
+
+
+def test_from_documents_applies_domain_confidence_thresholds() -> None:
+    docs = [
+        {
+            "cue_text": "보험 약관 PDF 헤더 검증",
+            "lesson_text": "%PDF 매직바이트와 바이트 크기를 전수 확인한다.",
+            "confidence_code": "LOW",
+            "measured_count": 3,
+            "valid_ratio": 1.0,
+        },
+        {
+            "cue_text": "주식 단기 시그널",
+            "lesson_text": "표본 부족 시 보수적으로 해석한다.",
+            "confidence_code": "HIGH",
+            "measured_count": 5,
+            "valid_ratio": 1.0,
+        },
+    ]
+    stock_store = Harness2MemoryStore.from_documents(docs)
+    assert stock_store.recall("보험 약관", limit=1)[0].confidence_code == "MEDIUM"
+    assert stock_store.recall("주식 단기", limit=1)[0].confidence_code == "MEDIUM"
+
+    insurer_store = Harness2MemoryStore.from_documents(docs, min_high_samples=3)
+    assert insurer_store.recall("보험 약관", limit=1)[0].confidence_code == "HIGH"
