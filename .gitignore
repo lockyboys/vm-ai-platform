@@ -168,6 +168,21 @@ harness/mcp/sps_harness_server[0-9].py
 /list.txt
 /test99.py
 haness/
+# 유튜브 도구 소스만 추적하고 기존 임시 파일은 계속 제외한다.
+!/haness/
+/haness/*
+!/haness/video_agent/
+/haness/video_agent/*
+!/haness/video_agent/__init__.py
+!/haness/video_agent/audio.py
+!/haness/video_agent/collector.py
+!/haness/video_agent/graph.py
+!/haness/video_agent/request.py
+!/haness/video_agent/settings.py
+!/haness/video_agent/source.py
+!/haness/video_agent/state.py
+!/haness/video_agent/vision.py
+!/haness/video_agent/web_search.py
 video/*.mp4
 video/list.txt
 FastAPI/LangGraph/LangGraph_MariaDB_Memory_Agent[0-9].py
