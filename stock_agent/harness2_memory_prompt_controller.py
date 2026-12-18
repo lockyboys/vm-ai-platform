@@ -142,6 +142,83 @@ def evaluate_confidence_code(
     return "LOW"
 
 
+def score_doc_to_experience(
+    doc: dict[str, Any],
+    *,
+    min_high_samples: int = 30,
+    include_pending: bool = False,
+) -> Harness2ExperienceMemory | None:
+    """stock_korea_daily_score 원본 문서를 Harness2ExperienceMemory로 변환한다.
+
+    Args:
+        doc: MongoDB stock_korea_daily_score 원본 문서(results/pass_line/verdict_json 등).
+        min_high_samples: HIGH confidence 승격 최소 표본 수.
+        include_pending: True면 verdict_json이 아직 없는 문서도 LOW로 적재한다.
+    """
+    if not isinstance(doc, dict):
+        return None
+
+    verdict_json = doc.get("verdict_json") if isinstance(doc.get("verdict_json"), dict) else {}
+    has_verdict = any(k in verdict_json for k in ("d20", "d60"))
+    if not has_verdict and not include_pending:
+        return None
+
+    run_date = str(doc.get("run_date") or doc.get("_id") or "unknown")
+    pass_line = doc.get("pass_line", 70)
+    results = doc.get("results") or []
+
+    candidates = [
+        row
+        for row in results
+        if isinstance(row, dict) and row.get("total") is not None and float(row["total"]) >= float(pass_line)
+    ]
+    cand_names = [str(row.get("name") or row.get("stock")) for row in candidates]
+    zero_items: set[str] = set()
+    for row in candidates:
+        for ev in row.get("evidence") or []:
+            if isinstance(ev, dict) and ev.get("점수") == 0 and ev.get("항목"):
+                zero_items.add(str(ev["항목"]))
+
+    cue_parts = [
+        run_date,
+        f"pass_line={pass_line}",
+        f"후보={len(candidates)}종목({', '.join(cand_names) if cand_names else '없음'})",
+    ]
+    if zero_items:
+        cue_parts.append(f"0점항목={','.join(sorted(zero_items))}")
+    cue_text = " | ".join(cue_parts)
+
+    if has_verdict:
+        info = summarize_verdict_feedback(verdict_json)
+        latest_key = "d60" if "d60" in verdict_json else "d20"
+        latest = verdict_json.get(latest_key) or {}
+        measured = int(latest.get("measured_count") or 0)
+        missing = int(latest.get("missing_count") or 0)
+        total = measured + missing
+        valid_ratio = (measured / total) if total > 0 else 0.0
+        excess_pp = latest.get("excess_pp")
+        cohort_ret = latest.get("cohort_return_pct")
+        lesson_text = (
+            f"{latest_key} {info['latest_verdict']} "
+            f"(초과수익률 {excess_pp}%p, 후보군 {cohort_ret}%, 표본 {measured}/{total})"
+        )
+        confidence_code = evaluate_confidence_code(
+            measured_count=measured,
+            valid_ratio=valid_ratio,
+            min_high_samples=min_high_samples,
+        )
+    else:
+        lesson_text = "사후 판정 대기(20·60거래일 미경과)"
+        confidence_code = "LOW"
+
+    return Harness2ExperienceMemory(
+        cue_text=cue_text,
+        lesson_text=lesson_text,
+        confidence_code=confidence_code,
+        verdict_json=verdict_json,
+    )
+
+
 class Harness2MemoryStore:
     """인메모리 + 키워드 매칭 + 사후 검증(verdict_json) 가중치 기반 경험 메모리 저장소.
 
@@ -231,6 +308,26 @@ class Harness2MemoryStore:
                     verdict_json=verdict_json,
                 )
             )
+        return cls(memories)
+
+    @classmethod
+    def from_score_documents(
+        cls,
+        documents: list[dict[str, Any]],
+        *,
+        min_high_samples: int = 30,
+        include_pending: bool = False,
+    ) -> "Harness2MemoryStore":
+        """stock_korea_daily_score 원본 문서 목록을 어댑터로 변환해 경험 메모리를 적재한다."""
+        memories: list[Harness2ExperienceMemory] = []
+        for doc in documents or []:
+            mem = score_doc_to_experience(
+                doc,
+                min_high_samples=min_high_samples,
+                include_pending=include_pending,
+            )
+            if mem is not None:
+                memories.append(mem)
         return cls(memories)
 
     @classmethod

@@ -16,6 +16,7 @@ from stock_agent.harness2_memory_prompt_controller import (
     decide_next_step_with_llm,
     evaluate_confidence_code,
     format_verdict_report_section,
+    score_doc_to_experience,
     summarize_verdict_feedback,
 )
 
@@ -272,3 +273,55 @@ def test_from_mongodb_loader_and_llm_fallback_behavior() -> None:
     )
     assert step_one["next_step"] in {"research", "analysis", "report", "end"}
     assert step_cap["next_step"] == "end"
+
+
+def test_score_doc_to_experience_pending_and_verdict() -> None:
+    # 실측 2026-12-07 구조(verdict_json 없음)
+    pending_doc = {
+        "_id": "2026-12-07",
+        "pass_line": 70,
+        "results": [
+            {
+                "stock": "271560",
+                "name": "오리온",
+                "total": 72,
+                "evidence": [{"항목": "매수시점", "점수": 0}],
+            },
+            {
+                "stock": "032640",
+                "name": "LG유플러스",
+                "total": 70,
+                "evidence": [{"항목": "수요", "점수": 0}, {"항목": "매수시점", "점수": 0}],
+            },
+            {"stock": "005930", "name": "삼성전자", "total": 56, "evidence": []},
+        ],
+    }
+    assert score_doc_to_experience(pending_doc) is None
+
+    pending_mem = score_doc_to_experience(pending_doc, include_pending=True)
+    assert pending_mem is not None
+    assert "2026-12-07" in pending_mem.cue_text
+    assert "오리온" in pending_mem.cue_text
+    assert "LG유플러스" in pending_mem.cue_text
+    assert "삼성전자" not in pending_mem.cue_text
+    assert pending_mem.confidence_code == "LOW"
+    assert "사후 판정 대기" in pending_mem.lesson_text
+
+    verdict_doc = {
+        **pending_doc,
+        "verdict_json": {
+            "d20": {
+                "verdict": "HELPED",
+                "excess_pp": 4.2,
+                "cohort_return_pct": 6.5,
+                "measured_count": 3,
+                "missing_count": 0,
+            }
+        },
+    }
+    store = Harness2MemoryStore.from_score_documents([pending_doc, verdict_doc], min_high_samples=3)
+    recalled = store.recall("오리온 매수시점", limit=2)
+    assert len(recalled) == 1
+    assert recalled[0].confidence_code == "HIGH"
+    assert "d20 HELPED" in recalled[0].lesson_text
+    assert "+4.2" in recalled[0].lesson_text or "4.2%p" in recalled[0].lesson_text
