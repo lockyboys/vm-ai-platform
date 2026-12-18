@@ -127,24 +127,26 @@ def download_direct(url, dest, limit, timeout):
         conn.close()
 
 
-def probe_video(path):
+def probe_video(path, *, allow_audio=False):
     """정지 표지 이미지를 제외한 영상 스트림과 음성 유무를 확인한다."""
     from .collector import input_flags
     result = subprocess.run(
-        ["ffprobe", "-v", "error", *input_flags(path), "-show_entries",
+        ["ffprobe", "-v", "error", *input_flags(path, allow_audio=allow_audio), "-show_entries",
          "stream=codec_type:stream_disposition=attached_pic", "-of", "json", str(path)],
         capture_output=True, check=True, timeout=30)
     streams = json.loads(result.stdout)["streams"]
-    if not any(s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
-               for s in streams):
-        raise ValueError("영상 스트림 없음")
-    return any(s.get("codec_type") == "audio" for s in streams)
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    has_video = any(s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+                    for s in streams)
+    if not has_video and not (allow_audio and has_audio):
+        raise ValueError("영상 또는 지원되는 음성 스트림 없음")
+    return has_audio
 
 
 @contextmanager
-def prepare_media(value):
+def prepare_media(value, *, allow_audio=False):
     """외부 파일은 분석이 끝나면 삭제한다. 업로드 원본은 그대로 보존한다."""
-    _, kind = identify(value)
+    _, kind = identify(value, allow_audio=allow_audio)
     settings = get_settings()
     base = Path(settings["base_dir"]).resolve()
     root = base / "uploads"
@@ -160,6 +162,6 @@ def prepare_media(value):
             path = base / value
         else:
             raise ValueError("일반 영상만 지원")
-        video = collect_video({"video_path": str(path)})
-        video["has_audio"] = probe_video(video["video_path"])
+        video = collect_video({"video_path": str(path)}, allow_audio=allow_audio)
+        video["has_audio"] = probe_video(video["video_path"], allow_audio=allow_audio)
         yield video

@@ -42,7 +42,7 @@ def analyze_audio(state: dict) -> dict:
                 "ffmpeg",
                 "-nostdin",
                 "-loglevel", "error",
-                *input_flags(state["video_path"]),
+                *input_flags(state["video_path"], allow_audio=True),
                 "-i", state["video_path"],
                 "-vn",
                 "-ac", "1",

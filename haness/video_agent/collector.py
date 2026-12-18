@@ -12,21 +12,25 @@ from common.common_function import (
 )
 
 from .settings import get_settings
-from .request import SUFFIXES
+from .request import SUFFIXES, AUDIO_SUFFIXES
 
 # 플레이리스트·외부 네트워크를 여는 입력 포맷은 허용하지 않는다.
 INPUT_FLAGS = ["-protocol_whitelist", "file", "-format_whitelist",
                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,mxf,rm"]
 
 
-def input_flags(path):
+def input_flags(path, *, allow_audio=False):
     """짧은 전송 스트림을 MPEG-PS로 오인하지 않도록 검사와 추출에 같은 형식을 쓴다."""
     if Path(path).suffix.lower() in {".ts", ".mts", ".m2ts"}:
         return [*INPUT_FLAGS, "-f", "mpegts"]
-    return list(INPUT_FLAGS)
+    flags = list(INPUT_FLAGS)
+    if allow_audio:
+        # 음성 전용 demuxer만 추가하며 네트워크·재생목록은 계속 금지한다.
+        flags[-1] += ",wav,mp3,aac,flac,aiff"
+    return flags
 
 
-def collect_video(state: dict) -> dict:
+def collect_video(state: dict, *, allow_audio=False) -> dict:
     """
     입력 영상의 유효성을 검사한다.
 
@@ -59,7 +63,8 @@ def collect_video(state: dict) -> dict:
     if not path.is_file():
         raise FileNotFoundError("영상 파일이 없습니다.")
 
-    if path.suffix.lower() not in SUFFIXES:
+    allowed = SUFFIXES | AUDIO_SUFFIXES if allow_audio else SUFFIXES
+    if path.suffix.lower() not in allowed:
         raise ValueError("지원하지 않는 영상 형식입니다.")
 
     size = path.stat().st_size
