@@ -218,7 +218,7 @@ def find_targets_node(state: AgentState) -> dict:
     try:
         documents = mongodb.find(COLLECTION, {}, sort=[("_id", 1)])
     finally:
-        pass
+        mongodb.close()
     targets = [doc for doc in documents if needs_verdict(doc)]
     return {"targets": targets}
 
@@ -296,7 +296,13 @@ def judge_node(state: AgentState) -> dict:
     for document in state.get("targets") or []:
         computed = judge_document(document, bars, bench_bars)
         if any(f"d{horizon}" in computed for horizon in HORIZONS):
-            verdicts.append({"_id": document["_id"], "verdict_json": computed})
+            existing = dict(document.get(VERDICT_FIELD) or {})
+            merged = {**existing, **computed}
+            for horizon in HORIZONS:
+                key = f"d{horizon}"
+                if key in existing:
+                    merged[key] = existing[key]
+            verdicts.append({"_id": document["_id"], "verdict_json": merged})
     report = {"mode": "preview" if state.get("preview") else "apply",
               "collection": COLLECTION, "targets": len(state.get("targets") or []),
               "judged": len(verdicts), "verdicts": verdicts}
@@ -372,12 +378,15 @@ def verify_node(state: AgentState) -> dict:
         return {}
     mongodb = rpt.open_mongodb()
     checked = []
-    for document_id in saved:
-        document = mongodb.find_one(COLLECTION, {"_id": document_id}) or {}
-        stored = document.get(VERDICT_FIELD) or {}
-        checked.append({"_id": document_id,
-                        "horizons": sorted(k for k in stored if k.startswith("d")),
-                        "updated_by": document.get("updated_by")})
+    try:
+        for document_id in saved:
+            document = mongodb.find_one(COLLECTION, {"_id": document_id}) or {}
+            stored = document.get(VERDICT_FIELD) or {}
+            checked.append({"_id": document_id,
+                            "horizons": sorted(k for k in stored if k.startswith("d")),
+                            "updated_by": document.get("updated_by")})
+    finally:
+        mongodb.close()
     print(json.dumps({"verified": checked}, ensure_ascii=False, indent=2, default=str))
     return {"report": {**(state.get("report") or {}), "verified": checked}}
 

@@ -188,3 +188,34 @@ def test_route_after_find():
     assert obs.route_after_find({"targets": [{"_id": "x"}]}) == "judge"
     assert obs.route_after_find({"targets": []}) == "empty"
     assert obs.route_after_find({}) == "empty"
+
+
+def test_judge_node_preserves_existing_d20_when_adding_d60():
+    # 목적: 이미 d20 판정이 저장된 문서에 d60이 추가될 때 기존 d20 판정과 메타데이터가 유실되지 않고 병합되는지 검증한다.
+    bench = make_bench(65)
+    doc = {
+        "_id": "doc-2026-09-01",
+        "run_date": bench[0]["date"],
+        "pass_line": 70,
+        "results": [{"stock": "005930", "total": 75}],
+        "verdict_json": {
+            "d20": {
+                "observed_dt": "2026-10-01T09:00:00+09:00",
+                "target_date": bench[20]["date"],
+                "cohort_return_pct": 5.0,
+                "benchmark_return_pct": 1.0,
+                "excess_pp": 4.0,
+                "verdict": "HELPED",
+                "measured_count": 1,
+                "missing_count": 0,
+            }
+        },
+    }
+    bars = {"069500": bench, "005930": bench}
+    out = obs.judge_node({"targets": [doc], "bars": bars, "preview": True})
+    assert out["report"]["judged"] == 1
+    merged = out["verdicts"][0]["verdict_json"]
+    assert "d20" in merged and "d60" in merged
+    assert merged["d20"]["verdict"] == "HELPED"
+    assert merged["d20"]["excess_pp"] == 4.0
+    assert "verdict" in merged["d60"]
