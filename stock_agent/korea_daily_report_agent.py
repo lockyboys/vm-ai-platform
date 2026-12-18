@@ -541,9 +541,44 @@ def score_node(state: AgentState) -> dict:
 def report_node(state: AgentState) -> dict:
     """채점 결과로 요약문을 만들고 표준출력에도 찍는다."""
     started = datetime.fromisoformat(state['started_at'])
-    report = build_report(state['results'], started.strftime('%Y-%m-%d %H:%M:%S'))
+    base_report = build_report(state['results'], started.strftime('%Y-%m-%d %H:%M:%S'))
+    report = append_verdict_memory_section(base_report, state.get('results') or [])
     print(report)
     return {'report': report}
+
+
+def append_verdict_memory_section(base_report: str, results: list) -> str:
+    """사후 판정(verdict_json)이 축적된 과거 점수를 회상해 보고서 본문에 안전하게 결합한다."""
+    try:
+        from stock_agent.harness2_memory_prompt_controller import (
+            Harness2MemoryStore,
+            compose_daily_report_from_store,
+            score_doc_to_experience,
+        )
+
+        mongodb = open_mongodb()
+        try:
+            raw_docs = list(mongodb.find(COLLECTION, {}, sort=[('_id', -1)], limit=100) or [])
+        finally:
+            mongodb.close()
+
+        memories = []
+        for doc in raw_docs:
+            exp = score_doc_to_experience(doc, include_pending=False)
+            if exp is not None:
+                memories.append(exp)
+        if not memories:
+            return base_report
+
+        top_names = ' '.join(
+            str(row.get('name') or '')
+            for row in sorted(results or [], key=lambda r: float(r.get('total') or 0), reverse=True)[:5]
+        ).strip()
+        store = Harness2MemoryStore(memories)
+        return compose_daily_report_from_store(base_report, query=top_names, store=store, chunk_limit=CHUNK_LIMIT)
+    except Exception as exc:
+        logger.warning('harness2 사후 판정 메모리 결합 건너뜀: %s', exc)
+        return base_report
 
 
 # MariaDB 실행이력 + MongoDB 문서 + sp_object_execution_link 를 한 번에 저장한다.

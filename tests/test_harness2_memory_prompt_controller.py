@@ -325,3 +325,38 @@ def test_score_doc_to_experience_pending_and_verdict() -> None:
     assert recalled[0].confidence_code == "HIGH"
     assert "d20 HELPED" in recalled[0].lesson_text
     assert "+4.2" in recalled[0].lesson_text or "4.2%p" in recalled[0].lesson_text
+
+
+def test_append_verdict_memory_section_integration(monkeypatch) -> None:
+    # 목적: korea_daily_report_agent.append_verdict_memory_section이 verdict 문서를 변환·결합하고
+    #       DB 예외 발생 시에도 기존 보고서 본문을 안전하게 반환하는지 검증한다.
+    from stock_agent import korea_daily_report_agent as rpt
+
+    class FakeMongo:
+        def find(self, _col, _q, sort=None, limit=100):
+            return [
+                {
+                    "run_date": "2026-10-01",
+                    "pass_line": 70,
+                    "results": [{"name": "삼성전자", "total": 78, "evidence": []}],
+                    "verdict_json": {
+                        "d20": {"verdict": "HELPED", "excess_pp": 4.2, "measured_count": 5, "missing_count": 0}
+                    },
+                }
+            ]
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(rpt, "open_mongodb", lambda: FakeMongo())
+    merged = rpt.append_verdict_memory_section(
+        "한국 20종목 요약",
+        [{"name": "삼성전자", "total": 80}],
+    )
+    assert "한국 20종목 요약" in merged
+    assert "[사후 검증(verdict_json) 교훈 반영]" in merged
+    assert "HELPED" in merged
+
+    monkeypatch.setattr(rpt, "open_mongodb", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
+    fallback = rpt.append_verdict_memory_section("한국 20종목 요약", [{"name": "삼성전자", "total": 80}])
+    assert fallback == "한국 20종목 요약"
