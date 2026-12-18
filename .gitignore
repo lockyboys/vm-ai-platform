@@ -183,6 +183,8 @@ haness/
 !/haness/video_agent/state.py
 !/haness/video_agent/vision.py
 !/haness/video_agent/web_search.py
+# 영상별 분석 캐시 및 프로세스 잠금 파일
+/.sps-video-v1/
 video/*.mp4
 video/list.txt
 FastAPI/LangGraph/LangGraph_MariaDB_Memory_Agent[0-9].py
