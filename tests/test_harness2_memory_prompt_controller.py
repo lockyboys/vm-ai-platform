@@ -228,3 +228,47 @@ def test_from_documents_applies_domain_confidence_thresholds() -> None:
 
     insurer_store = Harness2MemoryStore.from_documents(docs, min_high_samples=3)
     assert insurer_store.recall("보험 약관", limit=1)[0].confidence_code == "HIGH"
+
+
+def test_from_mongodb_loader_and_llm_fallback_behavior() -> None:
+    # 목적: document_loader 주입 경로와 빈 LLM 응답 폴백/최대 스텝 수렴을 검증한다.
+    captured: dict[str, object] = {}
+
+    def fake_loader(collection_name: str, query: dict[str, object], limit: int) -> list[dict[str, object]]:
+        captured["collection_name"] = collection_name
+        captured["query"] = query
+        captured["limit"] = limit
+        return [
+            {
+                "cue_text": "환율 1450원 상향 돌파",
+                "lesson_text": "현금 비중 보수적 유지",
+                "confidence_code": "LOW",
+                "measured_count": 30,
+                "valid_ratio": 1.0,
+            }
+        ]
+
+    store = Harness2MemoryStore.from_mongodb(
+        collection_name="stock_korea_daily_score",
+        query={"market": "KR"},
+        limit=15,
+        document_loader=fake_loader,
+    )
+    assert captured == {"collection_name": "stock_korea_daily_score", "query": {"market": "KR"}, "limit": 15}
+    recalled = store.recall("환율 1450원 돌파", limit=1)
+    assert len(recalled) == 1
+    assert recalled[0].confidence_code == "HIGH"
+
+    # 빈 dict 반환 시 max_steps 도달 전까지는 단계를 진행하고, 한도 도달 시 end로 수렴한다.
+    step_one = decide_next_step_with_llm(
+        prompt="기본 지시",
+        state={"step_count": 0, "max_steps": 3},
+        llm_decider=lambda _p, _s: {},
+    )
+    step_cap = decide_next_step_with_llm(
+        prompt="기본 지시",
+        state={"step_count": 2, "max_steps": 3},
+        llm_decider=lambda _p, _s: {},
+    )
+    assert step_one["next_step"] in {"research", "analysis", "report", "end"}
+    assert step_cap["next_step"] == "end"
