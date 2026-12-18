@@ -33,7 +33,7 @@ from harness.mcp.tool_registry import (
 EXPECTED_PROFILE_SIZES = {
     "dev": 29,  # Git·소스·테스트·리뷰·체크포인트
     "db": 26,  # Repository·Verified SQL·MongoDB·백업
-    "ops": 4,  # 운영 진단·크롤러·장기 메모리·유튜브 분석
+    "ops": 5,  # 운영 진단·크롤러·장기 메모리·영상 및 음성 분석
 }
 
 # 통합 도구로 흡수되어 MCP 노출에서 제거한 별칭 3종.
@@ -57,9 +57,9 @@ def test_each_profile_exposes_the_agreed_tool_count(profile: str, expected: int)
 
 
 def test_all_profile_is_the_exact_union_of_the_three_split_profiles() -> None:
-    """호환용 all(/mcp)은 dev+db+ops 합집합이어야 하고 총 59개여야 한다."""
+    """호환용 all(/mcp)은 dev+db+ops 합집합이어야 하고 총 60개여야 한다."""
     split_total = sum(EXPECTED_PROFILE_SIZES.values())
-    assert split_total == 59
+    assert split_total == 60
 
     all_names = _names("all")
     assert len(all_names) == split_total

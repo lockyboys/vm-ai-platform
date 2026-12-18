@@ -90,7 +90,7 @@ from harness.mcp.tools.verified_sql_tools import (
 )
 # 20261206 | Claude | Ulixee Hero 패시브 프로브 도구 (일반 공개 URL, 결과는 파일로만 저장)
 from harness.mcp.tools.crawler_probe_tools import crawler_probe
-from haness.video_agent.request import batch as analyze_youtube_batch
+from haness.video_agent.request import analyze_audio, batch as analyze_youtube_batch
 from harness.mcp.tools.execution_link_document_tools import mongodb_repair_execution_link_ids
 from harness.mcp.tools.mongodb_delete_tool import mongodb_delete_document
 from harness.mcp.tools.model_history_audit_ddl_tool import mariadb_ddl_execute
@@ -483,6 +483,7 @@ mcp.tool()(verified_sql_execute)
 mcp.tool()(crawler_probe)
 # 기본 요청은 dry-run이며 실제 분석 의존성은 실행 동의 확인 후 불러온다.
 mcp.tool(name="analyze_youtube_batch")(analyze_youtube_batch)
+mcp.tool()(analyze_audio)
 mcp.tool()(mariadb_ddl_execute)
 mcp.tool()(identifier_generate)
 mcp.tool()(object_lifecycle_reconcile)

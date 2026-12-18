@@ -30,7 +30,7 @@ from harness.mcp.tools.blind_review_jobs_v2 import (
     submit as submit_blind_review,
 )
 from harness.mcp.tools.crawler_probe_tools import crawler_probe
-from haness.video_agent.request import batch as analyze_youtube_batch
+from haness.video_agent.request import analyze_audio, batch as analyze_youtube_batch
 from harness.mcp.tools.execution_link_document_tools import mongodb_repair_execution_link_ids
 from harness.mcp.tools.execution_tools import mcp_codex_apps_run_python_source
 from harness.mcp.tools.git_mutation_tools import git_commit, git_stage_manage
@@ -153,10 +153,11 @@ DB_TOOL_SPECS: tuple[ToolSpec, ...] = (
 )
 
 OPS_TOOL_SPECS: tuple[ToolSpec, ...] = (
-    # 운영 진단·패시브 크롤러·에이전트 장기 메모리·유튜브 분석 (4)
+    # 운영 진단·패시브 크롤러·에이전트 장기 메모리·영상 및 음성 분석 (5)
     ("operational_service_diagnostics", operational_service_diagnostics),
     ("crawler_probe", crawler_probe),
     ("analyze_youtube_batch", analyze_youtube_batch),
+    ("analyze_audio", analyze_audio),
     ("agent_long_term_memory_save", agent_long_term_memory_save),
 )
 

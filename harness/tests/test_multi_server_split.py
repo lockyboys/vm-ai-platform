@@ -1,6 +1,6 @@
 # =============================================================================
 # File Name   : harness/tests/test_multi_server_split.py
-# Purpose     : 59개 도구의 3분할(sps-dev 29 / sps-db 26 / sps-ops 4) 및 경로 라우팅·lifespan 회귀 검증
+# Purpose     : 60개 도구의 3분할(sps-dev 29 / sps-db 26 / sps-ops 5) 및 경로 라우팅·lifespan 회귀 검증
 # =============================================================================
 
 from __future__ import annotations
@@ -36,8 +36,8 @@ def test_split_server_counts_disjointness_and_exact_union() -> None:
 
     assert len(dev_names) == 29
     assert len(db_names) == 26
-    assert len(ops_names) == 4
-    assert len(all_names) == 59
+    assert len(ops_names) == 5
+    assert len(all_names) == 60
 
     assert dev_names.isdisjoint(db_names)
     assert db_names.isdisjoint(ops_names)
