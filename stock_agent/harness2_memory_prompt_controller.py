@@ -370,40 +370,98 @@ def _parse_json_decision(raw_text: str) -> dict[str, Any]:
     return {}
 
 
-def default_llm_step_decider(prompt: str, state: dict[str, Any]) -> dict[str, Any]:
-    """환경 변수에 설정된 Gemini 키가 있으면 REST 호출로 단계·프롬프트를 결정한다."""
+def _call_ollama_decider(system_instruction: str, prompt: str, timeout: int = 15) -> dict[str, Any]:
+    base_url = (os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_BASE_URL") or os.getenv("HARNESS2_OLLAMA_URL") or "").strip().rstrip("/")
+    model = (os.getenv("HARNESS2_OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or "qwen4b-fast:latest").strip()
+    if not base_url or not model:
+        return {}
+    import urllib.request
+    payload = {"model": model, "stream": False, "format": "json", "options": {"temperature": 0.1},
+               "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt}]}
+    req = urllib.request.Request(f"{base_url}/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                   headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        return _parse_json_decision(str(((body.get("message") or {}).get("content")) or ""))
+    except Exception:
+        return {}
+
+def _call_openai_decider(system_instruction: str, prompt: str, timeout: int = 15) -> dict[str, Any]:
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return {}
+    import urllib.request
+    model = (os.getenv("HARNESS2_OPENAI_MODEL") or "gpt-4o-mini").strip()
+    payload = {"model": model, "temperature": 0.1, "response_format": {"type": "json_object"},
+               "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt}]}
+    req = urllib.request.Request("https://api.openai.com/v1/chat/completions", data=json.dumps(payload).encode("utf-8"),
+                                   headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        choices = body.get("choices") or []
+        return _parse_json_decision(str((((choices[0] or {}).get("message") or {}).get("content")) or ""))
+    except Exception:
+        return {}
+
+def _call_claude_decider(system_instruction: str, prompt: str, timeout: int = 15) -> dict[str, Any]:
+    api_key = (os.getenv("ANTHROPIC_API_KEY") or "").strip()
+    if not api_key:
+        return {}
+    import urllib.request
+    model = (os.getenv("HARNESS2_CLAUDE_MODEL") or "claude-sonnet-4-5").strip()
+    payload = {"model": model, "max_tokens": 512, "temperature": 0.1, "system": system_instruction,
+               "messages": [{"role": "user", "content": prompt}]}
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=json.dumps(payload).encode("utf-8"),
+                                   headers={"Content-Type": "application/json", "x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                                   method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        blocks = body.get("content") or []
+        return _parse_json_decision("".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict)))
+    except Exception:
+        return {}
+
+def _call_gemini_decider(system_instruction: str, prompt: str, timeout: int = 15) -> dict[str, Any]:
     gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-    if gemini_key:
-        import urllib.request
+    if not gemini_key:
+        return {}
+    import urllib.request
+    model = (os.getenv("HARNESS2_DECIDER_MODEL") or "gemini-2.5-flash").strip()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+    payload = {"contents": [{"role": "user", "parts": [{"text": f"{system_instruction}\n\n{prompt}"}]}],
+               "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                   headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        candidates = body.get("candidates") or []
+        parts = (((candidates[0] or {}).get("content") or {}).get("parts") or [])
+        return _parse_json_decision("".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)))
+    except Exception:
+        return {}
 
-        model = (os.getenv("HARNESS2_DECIDER_MODEL") or "gemini-2.5-flash").strip()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-        system_instruction = (
-            "당신은 한국 주식 리포트 LangGraph 제어기입니다. "
-            "반드시 JSON만 반환하세요: {\"next_step\": \"research|analysis|report|end\", \"updated_prompt\": \"...\"}."
-        )
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": f"{system_instruction}\n\n{prompt}"}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            candidates = body.get("candidates") or []
-            parts = (((candidates[0] or {}).get("content") or {}).get("parts") or [])
-            text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
-            return _parse_json_decision(text)
-        except Exception:
-            return {}
-
+def default_llm_step_decider(prompt: str, state: dict[str, Any]) -> dict[str, Any]:
+    """Ollama -> OpenAI -> Claude -> Gemini 순으로 단계·프롬프트를 결정한다."""
+    system_instruction = (
+        "당신은 한국 주식 리포트 LangGraph 제어기입니다. "
+        '반드시 JSON만 반환하세요: {"next_step": "research|analysis|report|end", "updated_prompt": "..."}.'
+    )
+    for caller in (_call_ollama_decider, _call_openai_decider, _call_claude_decider, _call_gemini_decider):
+        decision = caller(system_instruction, prompt)
+        if isinstance(decision, dict) and decision:
+            return decision
     return {}
 
+def _threshold_failure_directive(memories: list[Harness2ExperienceMemory]) -> str:
+    low_items = [m for m in memories if str(getattr(m, "confidence_code", "")).upper() == "LOW"]
+    if not low_items:
+        return "[THRESHOLD_GATE] status=PASS"
+    cues = ", ".join(m.cue_text for m in low_items[:3])
+    return f"[THRESHOLD_GATE] status=FAIL (LOW: {cues}) - 재조사·보수적 검증 우선, [임계값 미달·잠정 참고] 표기"
 
 def build_controlled_prompt(
     *,
@@ -437,6 +495,7 @@ def build_controlled_prompt(
         f"has_research={bool(state.get('research_data'))}\n"
         f"has_analysis={bool(state.get('analysis_result'))}\n"
         f"allowed_next_steps={list(ALLOWED_NEXT_STEPS)}\n"
+        f"{_threshold_failure_directive(recalled_memories)}\n"
         f"instruction=사후 검증(HELPED/HURT/NEUTRAL/PENDING)과 메모리 교훈, 현재 데이터 충족도를 바탕으로 "
         f"다음 단계와 수정된 지시문을 결정하라."
     )
@@ -482,9 +541,12 @@ def decide_next_step_with_llm(
         summarize_verdict_feedback(m.verdict_json)["latest_verdict"] == "HURT"
         for m in (recalled_memories or [])
     )
+    has_low_confidence = any(str(getattr(m, "confidence_code", "")).upper() == "LOW" for m in (recalled_memories or []))
     if not state.get("research_data"):
         default_next: NextStep = "research"
     elif has_hurt_memory and not state.get("reverified_after_hurt"):
+        default_next = "research"
+    elif has_low_confidence and not state.get("reverified_after_threshold_fail"):
         default_next = "research"
     elif not state.get("analysis_result"):
         default_next = "analysis"
