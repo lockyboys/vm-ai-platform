@@ -199,6 +199,7 @@ def test_judge_node_preserves_existing_d20_when_adding_d60():
         "pass_line": 70,
         "results": [{"stock": "005930", "total": 75}],
         "verdict_json": {
+            "base_date": bench[0]["date"],
             "d20": {
                 "observed_dt": "2026-10-01T09:00:00+09:00",
                 "target_date": bench[20]["date"],
@@ -218,4 +219,5 @@ def test_judge_node_preserves_existing_d20_when_adding_d60():
     assert "d20" in merged and "d60" in merged
     assert merged["d20"]["verdict"] == "HELPED"
     assert merged["d20"]["excess_pp"] == 4.0
+    assert merged["d20"]["observed_dt"] == "2026-10-01T09:00:00+09:00"
     assert "verdict" in merged["d60"]
