@@ -1,3 +1,4 @@
+import { normalizeContentType, waitForCapturedPdfUrl, partitionTermByPdfUrl, logCaptureSummary, type FailedTermRecord } from './pdf_url_capture';
 import Hero from '@ulixee/hero-playground';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -44,7 +45,7 @@ async function getCookies(hero: Hero): Promise<string> {
 async function fetchPdf(url: string, cookie: string, referer: string) {
   const res = await fetch(url, {
     headers: { Cookie: cookie, Referer: referer, 'User-Agent': 'Mozilla/5.0 Chrome/120.0.0.0' },
-    signal: AbortSignal.timeout(60000),
+    signal: AbortSignal.timeout(300000),
   });
   const buf = Buffer.from(await res.arrayBuffer());
   const ok = buf.length >= 4 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46;
@@ -88,8 +89,12 @@ async function crawlMeritz(hero: Hero, limit: number, download: boolean) {
 
   const target = limit > 0 ? rows.slice(0, limit) : rows;
   console.log(`[meritz] 전체 ${rows.length}건 중 ${target.length}건 처리`);
-  const cookie = await getCookies(hero);
+  // getCookies()의 JavascriptReady 대기가 타임아웃 나도 document.cookie로 폴백해 진행
+    const cookie = await getCookies(hero).catch(async () =>
+      String((await hero.getJsValue('document.cookie').catch(() => '')) ?? '')
+    );
   const results: TermItem[] = [];
+  const failedItems: FailedTermRecord[] = [];
 
   for (let i = 0; i < target.length; i++) {
     const r = target[i];
@@ -142,7 +147,7 @@ async function crawlKb(hero: Hero, limit: number, download: boolean) {
   const total: number = await hero.getJsValue(`document.querySelectorAll('table tbody tr td a').length`);
   const target = limit > 0 ? Math.min(limit, total) : total;
   console.log(`[kb] 전체 ${total}건 중 ${target}건 처리`);
-  const cookie = await getCookies(hero);
+  const cookie = await getCookies(hero).catch(async () => String((await hero.getJsValue('document.cookie').catch(() => '')) ?? ''));
   const results: TermItem[] = [];
   const seen = new Set<string>();
 
@@ -199,6 +204,8 @@ async function crawlHyundai(
   saleStatusMode: 'all' | 'selling' | 'discontinued' = 'all',
   docTypesMode: 'all' | 'terms' = 'all',
 ) {
+  // crawlHyundai 전용 실패 레코드 목록 (빈 pdfUrl 격리용)
+  const failedItems: FailedTermRecord[] = [];
   const listUrl = 'https://www.hi.co.kr/serviceAction.do?menuId=100932';
   const outDir = path.join(BASE_OUTPUT, 'hyundai');
   const pdfDir = path.join(outDir, 'pdfs');
@@ -223,12 +230,29 @@ async function crawlHyundai(
   const tab = await hero.activeTab;
   tab.on('resource', async (r) => {
     // 약관 PDF 또는 파일 다운로드 엔드포인트 후킹 (HTML/JS 제외)
-    const ct = r.response?.headers?.['content-type'] ?? '';
+    const ct = normalizeContentType(r.response?.headers?.['content-type']);
     if (/\.pdf(\?|$)|FileActionServlet|fileDownload|download/i.test(r.url) || /application\/pdf/i.test(ct)) {
       dlUrl = r.url;
       return;
     }
     if (r.url.includes('/ajax.xhi') && r.request.method === 'POST') {
+      // 모든 POST /ajax.xhi 중 HHCA0310M26S 응답은 전체 JSON 출력
+      try {
+        const peekBody = await r.response.json;
+        const peekMsg = Array.isArray(peekBody?.messages) ? peekBody.messages[0] : undefined;
+        if (peekMsg?.tranId === 'HHCA0310M26S') {
+          const apnflId = peekBody?.data?.apnflId;
+          const savPath = peekBody?.data?.savPath;
+          const savFileNm = peekBody?.data?.savFileNm;
+          const flExts = peekBody?.data?.flExts || 'pdf';
+          // bizCommon.js 공식 규칙: /FileActionServlet/download/0/{파일경로}/{확장자포함물리파일명}
+          if (savPath && savFileNm) {
+            const cleanPath = String(savPath).replace(/^\/+/, '').replace(/\/+$/, '');
+            const cleanName = encodeURIComponent(`${savFileNm}.${flExts}`);
+            dlUrl = `https://www.hi.co.kr/FileActionServlet/download/0/${cleanPath}/${cleanName}`;
+          }
+        }
+      } catch {}
       ajaxSeq += 1;
       try {
         const body = await r.response.json;
@@ -238,6 +262,15 @@ async function crawlHyundai(
           status: r.response?.statusCode,
           topKeys: body && typeof body === 'object' ? Object.keys(body) : [],
         };
+        // awardList가 아닌 모든 /ajax.xhi 응답에서 배열 키와 파일 ID 후보 출력
+        if (body?.data && typeof body.data === 'object') {
+          const dataKeys = Object.keys(body.data);
+          const arrKeys = dataKeys.filter((k) => Array.isArray(body.data[k]) && body.data[k].length > 0 && k !== 'awardList' && k !== 'basYyList');
+          if (arrKeys.length > 0) {
+            const firstKey = arrKeys[0];
+            // [DIAG_AJAX] 진단 로그 제거됨
+          }
+        }
       } catch {
         lastAjaxMeta = { status: r.response?.statusCode };
       }
@@ -264,7 +297,7 @@ async function crawlHyundai(
           ];
 
   for (const statusTarget of targetStatuses) {
-    if (limit > 0 && results.length >= limit) break;
+    if (limit > 0 && (results.length + failedItems.length) >= limit) break;
     await hero.goto(listUrl, { timeoutMs: 60000 });
     // waitForPaintingStable()은 백그라운드 폴링이 있는 공시실 페이지에서 멈출 수 있어 DOM 요소 출현으로 대기한다.
     for (let w = 0; w < 30; w++) {
@@ -272,7 +305,7 @@ async function crawlHyundai(
       await hero.waitForMillis(500);
     }
     await hero.waitForMillis(1200);
-    const cookie = await getCookies(hero);
+    const cookie = await getCookies(hero).catch(async () => String((await hero.getJsValue('document.cookie').catch(() => '')) ?? ''));
 
     // 새 창(window.open)으로 열리는 PDF/미리보기 URL을 팝업 없이 즉시 포착하도록 훅 설치
     await hero.getJsValue(`(() => {
@@ -308,7 +341,7 @@ async function crawlHyundai(
     const lv2Loop = lv2Items.length > 0 ? lv2Items : [{ idx: -1, label: 'default' }];
 
     for (const lv2 of lv2Loop) {
-      if (limit > 0 && results.length >= limit) break;
+      if (limit > 0 && (results.length + failedItems.length) >= limit) break;
       if (lv2.idx >= 0) {
         const seqBeforeLv2 = ajaxSeq;
         await hero.getJsValue(`(() => {
@@ -328,7 +361,7 @@ async function crawlHyundai(
       const lv3Loop = lv3Items.length > 0 ? lv3Items : [{ idx: -1, label: 'default' }];
 
       for (const lv3 of lv3Loop) {
-        if (limit > 0 && results.length >= limit) break;
+        if (limit > 0 && (results.length + failedItems.length) >= limit) break;
         if (lv3.idx >= 0) {
           const seqBeforeLv3 = ajaxSeq;
           await hero.getJsValue(`(() => {
@@ -349,7 +382,7 @@ async function crawlHyundai(
         const lv4Loop = lv4Items.length > 0 ? lv4Items : [{ idx: -1, label: '' }];
 
         for (const lv4 of lv4Loop) {
-          if (limit > 0 && results.length >= limit) break;
+          if (limit > 0 && (results.length + failedItems.length) >= limit) break;
           if (lv4.idx >= 0) {
             const seqBeforeLv4 = ajaxSeq;
             await hero.getJsValue(`(() => {
@@ -364,7 +397,7 @@ async function crawlHyundai(
 
           let pageNo = 1;
           while (true) {
-            if (limit > 0 && results.length >= limit) break;
+            if (limit > 0 && (results.length + failedItems.length) >= limit) break;
       const rows: Array<{
         idx: number;
         name: string;
@@ -406,7 +439,7 @@ async function crawlHyundai(
       const ajaxInfo = lastAjaxMeta.tranId ? ` tranId=${lastAjaxMeta.tranId}` : '';
       console.log(`[hyundai:${statusTarget.mode}:${lv2.label}/${lv3.label}/${lv4.label || '-'}:p${pageNo}] 탐색 행 ${rows.length}건 (docTypes=${docTypesMode}${ajaxInfo})`);
       for (const r of rows) {
-        if (limit > 0 && results.length >= limit) break;
+        if (limit > 0 && (results.length + failedItems.length) >= limit) break;
         const effectiveName = lv4.label && r.name.length < 4 ? lv4.label : r.name;
         if (isExcluded(effectiveName, docTypesMode)) continue;
 
@@ -414,7 +447,7 @@ async function crawlHyundai(
         const eKey = r.eDate.replace(/\./g, '') || '현재';
 
         for (const btn of r.buttons) {
-          if (limit > 0 && results.length >= limit) break;
+          if (limit > 0 && (results.length + failedItems.length) >= limit) break;
           if (isExcluded(btn.label, docTypesMode)) continue;
           if (docTypesMode === 'terms' && !btn.label.includes('약관')) continue;
 
@@ -431,22 +464,53 @@ async function crawlHyundai(
           try {
             dlUrl = btn.directUrl ? new URL(btn.directUrl, 'https://www.hi.co.kr').href : null;
             if (!dlUrl) {
-              await hero.getJsValue(`(() => {
+              const diagOuter = await hero.getJsValue(`(() => {
                 window.__capturedPdfUrls = [];
                 const tr = document.querySelectorAll('table tbody tr')[${r.idx}];
                 const btns = tr ? Array.from(tr.querySelectorAll('a, button')) : [];
                 const targetBtn = btns[${btn.btnIdx}];
-                if (targetBtn && typeof targetBtn.click === 'function') targetBtn.click();
-              })()`);
-              for (let w = 0; w < 16 && !dlUrl; w++) {
-                const opened: string[] = await hero.getJsValue(`(() => (window.__capturedPdfUrls || []).slice())()`);
-                const hit = opened.find((u) => /\.pdf(\?|$)|FileActionServlet|fileDownload|download/i.test(u));
-                if (hit) {
-                  dlUrl = new URL(hit, 'https://www.hi.co.kr').href;
-                  break;
+                window.__diagClick = [];
+                // form.submit 훅 설치 (중복 설치 방지)
+                if (!window.__diagSubmitPatched) {
+                  window.__diagSubmitPatched = true;
+                  const origSubmit = HTMLFormElement.prototype.submit;
+                  HTMLFormElement.prototype.submit = function() {
+                    window.__diagClick.push({ type: 'form.submit', action: this.action, method: this.method });
+                    return origSubmit.apply(this, arguments);
+                  };
                 }
-                await hero.waitForMillis(250);
-              }
+                const html = targetBtn ? targetBtn.outerHTML : '(no button)';
+                // data-* 속성 및 부모 tr 속성 확인
+                const trData = tr ? Object.assign({}, tr.dataset || {}) : {};
+                if (targetBtn && typeof targetBtn.click === 'function') targetBtn.click();
+                // 버튼에 바인딩된 jQuery 이벤트, 전역 linkPdf 여부, 부모 행 텍스트 확인
+                const jqEvents = (window.jQuery && targetBtn && window.jQuery._data)
+                  ? Object.keys((window.jQuery._data(targetBtn, 'events') || {}))
+                  : [];
+                const linkPdfFn = typeof window.linkPdf === 'function' ? window.linkPdf.toString() : null;
+                return {
+                  html,
+                  trData,
+                  captured: window.__capturedPdfUrls,
+                  diagClick: window.__diagClick,
+                  jqEvents,
+                  hasLinkPdf: typeof window.linkPdf,
+                  linkPdfFn,
+                  cbFn: typeof window.callback_HHCA0310M26S === 'function' ? window.callback_HHCA0310M26S.toString().slice(0, 300) : null,
+                  scriptUuidHits: (document.body.innerHTML.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ig) || []).slice(0, 3),
+                };
+              })()`);
+              // console.log('[DIAG_BTN]', docType, diagOuter);
+              // 3중 캡처(리소스 후킹 -> window.open 훅 -> 새 팝업 탭 URL)로 PDF URL 확보
+              const prevTabCount = (await hero.tabs).length;
+              dlUrl = await waitForCapturedPdfUrl(
+                hero,
+                'https://www.hi.co.kr',
+                () => dlUrl,
+                prevTabCount,
+                4000
+              );
+              // [DIAG_RESULT] 제거됨
             }
 
             const item: TermItem = {
@@ -462,7 +526,7 @@ async function crawlHyundai(
             };
 
             if (download && dlUrl) {
-              const activeCookie = (await getCookies(hero)) || cookie;
+              const activeCookie = (await getCookies(hero).catch(async () => String((await hero.getJsValue('document.cookie').catch(() => '')) ?? ''))) || cookie;
               const res = await fetchPdf(dlUrl, activeCookie, listUrl);
               if (res.status === 401 || res.status === 403 || res.status === 429) throw new Error(`HTTP ${res.status} 차단`);
               if (res.ok && res.buf) {
@@ -474,7 +538,7 @@ async function crawlHyundai(
               }
               await sleep(DELAY_MS);
             }
-            results.push(item);
+            partitionTermByPdfUrl(item, results, failedItems);
             if (!download || item.localPath) {
               doneKeys.add(uniqKey);
             }
@@ -485,12 +549,15 @@ async function crawlHyundai(
 
           if (results.length % 10 === 0) {
             fs.writeFileSync(termsPath, JSON.stringify(results, null, 2), 'utf-8');
+  const failedPath = path.join(path.dirname(termsPath), 'failed_terms.json');
+  fs.writeFileSync(failedPath, JSON.stringify(failedItems, null, 2), 'utf-8');
+  logCaptureSummary('hyundai', results.length, failedItems.length);
             fs.writeFileSync(ckptPath, JSON.stringify(Array.from(doneKeys), null, 2), 'utf-8');
           }
         }
       }
 
-      if (limit > 0 && results.length >= limit) break;
+      if (limit > 0 && (results.length + failedItems.length) >= limit) break;
       const nextPage = pageNo + 1;
       const moved: boolean = await hero.getJsValue(`(() => {
         const pagingLinks = Array.from(document.querySelectorAll('.paging a, .pagination a, a[onclick*="page"], a[onclick*="Page"]'));
